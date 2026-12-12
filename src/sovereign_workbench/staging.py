@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from .adapters import AdapterError, consume_staging_grant
-from .guarded_io import read_regular, publish, remove_verified
+from .guarded_io import hash_regular, read_regular, publish, remove_verified
 
 import hashlib
 import json
@@ -34,8 +34,7 @@ def _canonical(value: object) -> bytes:
 
 
 def _hash_file(path: Path, maximum: int) -> tuple[str, int]:
-    data, _ = read_regular(path, maximum)
-    return hashlib.sha256(data).hexdigest(), len(data)
+    return hash_regular(path, maximum)
 
 
 def build_plan(source: Path, staging_root: Path, *, max_bytes: int = 100 * 1024 * 1024) -> dict:

@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import RLock
+from threading import BoundedSemaphore, RLock
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
@@ -64,6 +64,8 @@ class CompanionService:
     plans: dict[str, dict] = field(default_factory=dict)
     started_at: float = field(default_factory=time.monotonic)
     lock: RLock = field(default_factory=RLock)
+    _preview_slot: BoundedSemaphore = field(default_factory=lambda: BoundedSemaphore(1),
+                                            init=False, repr=False)
 
     def token_valid(self) -> bool:
         return time.monotonic() - self.started_at < self.config.token_ttl_seconds
@@ -107,15 +109,21 @@ class CompanionService:
         if not all(p.is_absolute() and ".." not in p.parts for p in pair) or not any(
                 tuple(map(str, pair)) == tuple(map(str, allowed)) for allowed in self.config.staging_pairs):
             raise CompanionError(HTTPStatus.FORBIDDEN, "Source and destination not approved locally")
-        plan = build_plan(Path(body["source_path"]), Path(body["staging_root"]),
-                          max_bytes=_bounded_int(body.get("max_bytes", 100 * 1024 * 1024), 1, 1024 ** 3))
-        with self.lock:
-            self.plans[plan["plan_id"]] = {
-                "plan": plan, "created_at": time.monotonic(), "state": "planned",
-            }
-        self._audit("plan_created", plan_id=plan["plan_id"],
-                    detail={"source_sha256": plan["source_sha256"], "authority": "none"})
-        return plan
+        ceiling = 100 * 1024 * 1024
+        limit = _bounded_int(body.get("max_bytes", ceiling), 1, ceiling)
+        if not self._preview_slot.acquire(blocking=False):
+            raise CompanionError(HTTPStatus.TOO_MANY_REQUESTS, "Another preview is in progress")
+        try:
+            plan = build_plan(*pair, max_bytes=limit)
+            with self.lock:
+                self.plans[plan["plan_id"]] = {
+                    "plan": plan, "created_at": time.monotonic(), "state": "planned",
+                }
+            self._audit("plan_created", plan_id=plan["plan_id"],
+                        detail={"source_sha256": plan["source_sha256"], "authority": "none"})
+            return plan
+        finally:
+            self._preview_slot.release()
 
     def _claim_plan(self, plan_id: str, expected: str, claimed: str) -> dict:
         with self.lock:

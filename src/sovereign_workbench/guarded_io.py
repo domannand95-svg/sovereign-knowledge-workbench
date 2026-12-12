@@ -1,4 +1,5 @@
 """Pin directory components while opening, publishing or removing a child."""
+import hashlib
 import os
 import stat
 import secrets
@@ -61,7 +62,8 @@ def _name(path, fd):
     return path if fd is None else path.name
 
 
-def read_regular(path, limit):
+@contextmanager
+def _open_regular(path, limit):
     if limit < 0:
         raise ValueError("Invalid file size limit")
     with directory(path.parent) as fd:
@@ -75,10 +77,35 @@ def read_regular(path, limit):
             actual = os.fstat(stream.fileno())
             if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(info, actual):
                 raise OSError("File changed while opening")
-            data = stream.read(actual.st_size + 1)
-            if len(data) > limit or len(data) != actual.st_size:
-                raise OSError("Input grew or changed size")
-            return data, actual
+            if actual.st_size > limit:
+                raise OSError("Input grew beyond limit")
+            yield stream, actual
+
+
+def read_regular(path, limit):
+    with _open_regular(path, limit) as (stream, actual):
+        data = stream.read(actual.st_size + 1)
+        if len(data) != actual.st_size:
+            raise OSError("Input grew or changed size")
+        return data, actual
+
+
+def hash_regular(path, limit):
+    """Hash the checked handle without buffering the whole preview."""
+    digest = hashlib.sha256()
+    with _open_regular(path, limit) as (stream, initial):
+        remaining = initial.st_size
+        while remaining:
+            block = stream.read(min(remaining, 64 * 1024))
+            if not block:
+                raise OSError("Input truncated during hashing")
+            digest.update(block)
+            remaining -= len(block)
+        final = os.fstat(stream.fileno())
+        if (stream.read(1) or final.st_size != initial.st_size
+                or final.st_mtime_ns != initial.st_mtime_ns):
+            raise OSError("Input changed during hashing")
+        return digest.hexdigest(), initial.st_size
 
 
 def publish(target, data, *, stage=False):
