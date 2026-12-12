@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .http_limits import body_length
+
 import argparse
 import hmac
 import json
@@ -42,6 +44,8 @@ class CompanionConfig:
     plan_ttl_seconds: int = 300
     token_ttl_seconds: int = 8 * 60 * 60
     rate_limit_per_minute: int = 120
+
+    staging_pairs: tuple[tuple[Path, Path], ...] = ()
 
     def __post_init__(self) -> None:
         for origin in self.allowed_origins:
@@ -99,6 +103,10 @@ class CompanionService:
     def plan(self, body: dict) -> dict:
         _exact_keys(body, {"source_path", "staging_root"},
                     optional={"max_bytes"})
+        pair = (Path(body["source_path"]), Path(body["staging_root"]))
+        if not all(p.is_absolute() and ".." not in p.parts for p in pair) or not any(
+                tuple(map(str, pair)) == tuple(map(str, allowed)) for allowed in self.config.staging_pairs):
+            raise CompanionError(HTTPStatus.FORBIDDEN, "Source and destination not approved locally")
         plan = build_plan(Path(body["source_path"]), Path(body["staging_root"]),
                           max_bytes=_bounded_int(body.get("max_bytes", 100 * 1024 * 1024), 1, 1024 ** 3))
         with self.lock:
@@ -131,7 +139,8 @@ class CompanionService:
         _exact_keys(body, set())
         plan = self._claim_plan(plan_id, "planned", "authorizing")
         proposal = {"operation": "stage_copy", "target": plan["staged_path"],
-                    "report_sha256": plan["plan_id"]}
+                    "source_path": plan["source_path"], "source_sha256": plan["source_sha256"],
+                    "staging_root": plan["staging_root"], "report_sha256": plan["plan_id"]}
         try:
             receipt = self.authorizer(proposal)
             with connect_staging(self.config.staging_db) as database:
@@ -234,7 +243,7 @@ def make_handler(service: CompanionService):
 
         def _body(self) -> dict:
             try:
-                size = int(self.headers.get("Content-Length", "0"))
+                size = body_length(self.headers)
             except ValueError as exc:
                 raise CompanionError(HTTPStatus.BAD_REQUEST, "Invalid content length") from exc
             if size > 64 * 1024:
@@ -283,8 +292,8 @@ def make_handler(service: CompanionService):
             raise CompanionError(HTTPStatus.NOT_FOUND, "Unknown companion endpoint")
 
         def _handle(self) -> None:
-            if (not self._within_rate_limit() or not self._cors()
-                    or not self._contract_matches() or not self._authorized()):
+            if (not self._cors()
+                    or not self._contract_matches() or not self._authorized() or not self._within_rate_limit()):
                 return
             try:
                 status, payload = self._dispatch()
@@ -322,6 +331,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--plan-ttl-seconds", type=int, default=300)
     result.add_argument("--token-ttl-seconds", type=int, default=8 * 60 * 60)
     result.add_argument("--rate-limit-per-minute", type=int, default=120)
+    result.add_argument("--allow-stage", nargs=2, type=Path, action="append", default=[], metavar=("SOURCE", "ROOT"))
     result.add_argument("--session-file", type=Path)
     return result
 
@@ -350,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     token = secrets.token_urlsafe(32)
     config = CompanionConfig(
         args.state_db, args.staging_db, token, frozenset(args.allow_origin),
+        staging_pairs=tuple((src.absolute(), root.absolute()) for src, root in args.allow_stage),
         plan_ttl_seconds=_bounded_int(args.plan_ttl_seconds, 30, 3600),
         token_ttl_seconds=_bounded_int(args.token_ttl_seconds, 300, 24 * 60 * 60),
         rate_limit_per_minute=_bounded_int(args.rate_limit_per_minute, 10, 600),

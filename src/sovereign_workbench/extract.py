@@ -57,6 +57,25 @@ def _extract_docx(path: Path | BinaryIO, max_chars: int) -> tuple[str | None, st
     return "\n".join(paragraphs)[:max_chars], "extracted"
 
 
+def _pdf_pages(reader, limit):
+    from itertools import islice
+    remaining = min(max(limit, 0), 2_000_000)
+    parts = []
+    if remaining:
+        for index, page in enumerate(islice(reader.pages, 500)):
+            if index:
+                parts.append("\n")
+                remaining -= 1
+                if not remaining:
+                    break
+            chunk = (page.extract_text() or "")[:remaining]
+            parts.append(chunk)
+            remaining -= len(chunk)
+            if not remaining:
+                break
+    return "".join(parts), "extracted"
+
+
 def extract_text(path: Path, *, max_chars: int = 200_000) -> tuple[str | None, str]:
     if path.suffix.casefold() in TEXT_SUFFIXES:
         try:
@@ -73,8 +92,7 @@ def extract_text(path: Path, *, max_chars: int = 200_000) -> tuple[str | None, s
         except ImportError:
             return None, "pdf_dependency_missing"
         try:
-            text = "\n".join(page.extract_text() or "" for page in PdfReader(path).pages)
-            return text[:max_chars], "extracted"
+            return _pdf_pages(PdfReader(path), max_chars)
         except Exception:
             return None, "pdf_extraction_failed"
     return None, "unsupported_type"
@@ -101,8 +119,7 @@ def extract_text_from_bytes(data: bytes, suffix: str, *,
         except ImportError:
             return None, "pdf_dependency_missing"
         try:
-            text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(data)).pages)
-            return text[:max_chars], "extracted"
+            return _pdf_pages(PdfReader(BytesIO(data)), max_chars)
         except Exception:
             return None, "pdf_extraction_failed"
     return None, "unsupported_type"

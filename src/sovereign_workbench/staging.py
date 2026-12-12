@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from .guarded_io import read_regular, publish, remove_verified
+
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import secrets
 from datetime import datetime, timezone
@@ -32,19 +33,14 @@ def _canonical(value: object) -> bytes:
 
 
 def _hash_file(path: Path, maximum: int) -> tuple[str, int]:
-    digest, size = hashlib.sha256(), 0
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            size += len(chunk)
-            if size > maximum:
-                raise StagingError("Source exceeds configured staging limit")
-            digest.update(chunk)
-    return digest.hexdigest(), size
+    data, _ = read_regular(path, maximum)
+    return hashlib.sha256(data).hexdigest(), len(data)
 
 
 def build_plan(source: Path, staging_root: Path, *, max_bytes: int = 100 * 1024 * 1024) -> dict:
-    source = source.resolve(strict=True)
-    root = staging_root.resolve(strict=True)
+    source = source.absolute()
+    source.lstat()
+    root = staging_root.absolute()
     if source.is_symlink() or not source.is_file() or not root.is_dir():
         raise StagingError("Source and staging root must be regular contained objects")
     source_hash, size = _hash_file(source, max_bytes)
@@ -233,17 +229,11 @@ def execute(database: sqlite3.Connection, plan: dict, receipt: dict,
     rollback_json = None
     source, target = Path(plan["source_path"]), Path(plan["staged_path"])
     try:
-        actual_hash, actual_size = _hash_file(source, max_bytes)
+        data, _ = read_regular(source, max_bytes)
+        actual_hash, actual_size = hashlib.sha256(data).hexdigest(), len(data)
         if actual_hash != plan["source_sha256"] or actual_size != plan["source_size"]:
             raise StagingError("Source changed after staging plan creation")
-        target.parent.mkdir(parents=True, exist_ok=False)
-        partial = target.with_suffix(target.suffix + ".partial")
-        with source.open("rb") as reader, partial.open("xb") as writer:
-            shutil.copyfileobj(reader, writer, 1024 * 1024)
-            writer.flush(); os.fsync(writer.fileno())
-        staged_hash, staged_size = _hash_file(partial, max_bytes)
-        if (staged_hash, staged_size) != (actual_hash, actual_size):
-            raise StagingError("Staged copy verification failed")
+        staged_hash = actual_hash
         rollback = {"contract_version":"sovereign.workbench.rollback-manifest.v1",
                     "operation":"rollback_stage_copy", "plan_id":plan["plan_id"],
                     "staged_path":str(target), "staged_sha256":staged_hash,
@@ -261,7 +251,9 @@ def execute(database: sqlite3.Connection, plan: dict, receipt: dict,
         # Do not publish unless this commit returns successfully. A database
         # exception leaves the destination unpublished for inspected recovery.
         database.commit()
-        partial.replace(target)
+        publish(target, data, stage=True)
+        if _hash_file(target, max_bytes) != (actual_hash, actual_size):
+            raise StagingError("Staged copy verification failed")
         completion = database.execute(
             "UPDATE staged_operations SET status='staged',publication_state='published' WHERE plan_id=? AND status='staging' "
             "AND receipt_json=? AND rollback_json=?",
@@ -343,13 +335,16 @@ def rollback(database: sqlite3.Connection, plan_id: str, receipt: dict) -> dict:
                      (json.dumps(receipt, sort_keys=True), plan_id)); database.commit()
     target, source = Path(manifest["staged_path"]), Path(manifest["source_path"])
     try:
-        staged_hash, staged_size = _hash_file(target, int(plan["source_size"]))
+        verify_plan(plan)
+        if str(target) != plan["staged_path"] or str(source) != plan["source_path"]:
+            raise StagingError("Rollback manifest mismatch")
+        data, identity = read_regular(target, int(plan["source_size"]))
+        staged_hash, staged_size = hashlib.sha256(data).hexdigest(), len(data)
         source_hash, source_size = _hash_file(source, int(plan["source_size"]))
         if staged_hash != manifest["staged_sha256"] or source_hash != manifest["source_sha256"] \
                 or staged_size != source_size:
             raise StagingError("Rollback identity verification failed")
-        target.unlink()
-        target.parent.rmdir()
+        remove_verified(target, identity)
         result = dict(manifest); result["status"] = "rolled_back"
         database.execute("UPDATE staged_operations SET status='rolled_back',rollback_json=? WHERE plan_id=?",
                          (json.dumps(result, sort_keys=True), plan_id)); database.commit()

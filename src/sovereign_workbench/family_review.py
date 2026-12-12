@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .guarded_io import read_regular
+
 import hashlib
 import json
 import re
@@ -7,7 +9,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
 
-from .extract import extract_text
+from .extract import extract_text_from_bytes
 
 
 WORDS = re.compile(r"[a-z0-9]+")
@@ -77,17 +79,14 @@ def _claim_units(text: str) -> list[tuple[str, str, str]]:
 
 
 def _verified_text(root: str, relative_path: str, expected_sha256: str) -> str:
-    base = Path(root).resolve(strict=True)
-    path = (base / Path(relative_path.replace("/", "\\"))).resolve(strict=True)
-    if not path.is_relative_to(base) or path.is_symlink() or not path.is_file():
+    base = Path(root).absolute()
+    path = base / relative_path.replace("\\", "/")
+    if not path.is_relative_to(base) or ".." in path.parts:
         raise ValueError("Family source escapes its admitted archive root")
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != expected_sha256:
+    data, _ = read_regular(path, 100 * 1024 * 1024)
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
         raise ValueError("Family source hash changed after intake")
-    text, status = extract_text(path)
+    text, status = extract_text_from_bytes(data, path.suffix)
     if status != "extracted" or text is None:
         return ""
     return text
@@ -113,14 +112,15 @@ def build_family_proposals(database: sqlite3.Connection) -> dict[str, int]:
         if left_root != right_root:
             parent[max(left_root, right_root)] = min(left_root, right_root)
 
-    by_path = {row[1]: row for row in rows}
+    roots = {row[0]: row[5] for row in rows}
+    by_path = {(row[5], row[1], row[2]): row for row in rows}
     relationship_edges = database.execute(
-        "SELECT r.source_id,r.related_relative_path FROM archive_review_relationships r "
+        "SELECT r.source_id,r.related_relative_path,r.related_sha256 FROM archive_review_relationships r "
         "WHERE r.relationship_type IN ('EXACT_DUPLICATE','POSSIBLE_PARENT','VERSION_SIBLING',"
         "'POSSIBLE_SUPERSEDES','HASH_COMPANION')"
     ).fetchall()
-    for source_id, related_path in relationship_edges:
-        related = by_path.get(related_path)
+    for source_id, related_path, digest in relationship_edges:
+        related = by_path.get((roots.get(source_id), related_path, digest))
         if source_id in parent and related:
             union(source_id, related[0])
 

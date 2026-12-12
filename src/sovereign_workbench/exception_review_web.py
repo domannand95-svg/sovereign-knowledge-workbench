@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .http_limits import body_length
+
 import argparse
 import hmac
 import json
@@ -45,7 +47,7 @@ def make_server(state_db: Path, reviewer: str, token: str | None = None) -> tupl
             if urlparse(self.path).path!="/api/decision": self.send_json(HTTPStatus.NOT_FOUND,{"error":"Not found"}); return
             if not self.authorized(): self.send_json(HTTPStatus.UNAUTHORIZED,{"error":"Access denied"}); return
             try:
-                length=int(self.headers.get("Content-Length","0")); payload=json.loads(self.rfile.read(length))
+                length=body_length(self.headers); payload=json.loads(self.rfile.read(length))
                 required={"source_id","source_sha256","map_sha256","decision","reason"}
                 if not isinstance(payload,dict) or set(payload)!=required or not all(isinstance(payload[x],str) for x in required): raise ValueError("Invalid decision fields")
                 with connect(database_path) as database:

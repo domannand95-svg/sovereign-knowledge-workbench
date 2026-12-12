@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .guarded_io import publish
+
 import hashlib
 import json
 from pathlib import Path
@@ -24,7 +26,4 @@ def build_review_package(report: WorkbenchReport) -> dict:
 
 
 def write_review_package(package: dict, output: Path) -> None:
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_suffix(output.suffix + ".tmp")
-    temporary.write_bytes(canonical_json(package))
-    temporary.replace(output)
+    publish(output, canonical_json(package))

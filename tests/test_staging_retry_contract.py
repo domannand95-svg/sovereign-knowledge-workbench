@@ -268,11 +268,11 @@ class RetryContracts(unittest.TestCase):
 from pathlib import Path
 from sovereign_workbench import staging
 plan=json.loads(Path(sys.argv[2]).read_text())
-replace=Path.replace
-def crash(path,target):
-    result=replace(path,target)
+publish=staging.publish
+def crash(*args,**kwargs):
+    publish(*args,**kwargs)
     os._exit(73)
-Path.replace=crash
+staging.publish=crash
 with staging.connect(Path(sys.argv[1])) as db:
     staging.execute(db,plan,{'operation':'stage_copy','target':plan['staged_path'],'proposal_sha256':'0'*64})
 """

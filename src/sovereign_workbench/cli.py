@@ -272,6 +272,7 @@ def parser() -> argparse.ArgumentParser:
     repository_route = commands.add_parser(
         "archive-repository-route", help="Append a hash-bound repository-artifact route")
     repository_route.add_argument("source_id"); repository_route.add_argument("source_sha256")
+    repository_route.add_argument("--repository-root", type=Path, required=True)
     repository_route.add_argument("repository_name"); repository_route.add_argument("canonical_path", type=Path)
     repository_route.add_argument("relationship", choices=["SUPERSEDED_REPOSITORY_COPY",
                                                            "REPOSITORY_PROVENANCE_COPY",
@@ -653,7 +654,7 @@ def main(argv: list[str] | None = None) -> int:
             with connect_review_batches(args.state_db) as database:
                 route_id = route_repository_artifact(
                     database, source_id=args.source_id, source_sha256=args.source_sha256,
-                    repository_name=args.repository_name, canonical_path=args.canonical_path,
+                    repository_name=args.repository_name, canonical_path=args.canonical_path, repository_root=args.repository_root,
                     relationship=args.relationship, reviewer=args.reviewer, reason=args.reason)
                 print(json.dumps({"route_id": route_id, "authority": "none",
                                   "movement_authority": "not_authorized"}, sort_keys=True))
@@ -717,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise AdapterError("Writing a review package requires --authorize-output and a configured Sovereign authorizer")
             request_sovereign_authorization({
                 "operation": "write_review_package",
-                "target": str(args.output.resolve()),
+                "target": str(args.output.absolute()),
                 "report_sha256": package["report_sha256"],
             })
             write_review_package(package, args.output)

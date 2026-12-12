@@ -67,13 +67,14 @@ def audit_family_lineage(database: sqlite3.Connection) -> dict[str, object]:
             union(group[0], source_id)
 
     explicit_relationships: list[dict[str, object]] = []
-    path_index = {row[1]: row[0] for row in rows}
+    roots = dict(database.execute("SELECT source_id,root FROM review_sources"))
+    path_index = {(roots[row[0]], row[1], row[2]): row[0] for row in rows}
     if _table_exists(database, "archive_review_relationships"):
-        for source_id, relationship, related_path, confidence, evidence in database.execute(
-            "SELECT source_id,relationship_type,related_relative_path,confidence,evidence "
+        for source_id, relationship, related_path, digest, confidence, evidence in database.execute(
+            "SELECT source_id,relationship_type,related_relative_path,related_sha256,confidence,evidence "
             "FROM archive_review_relationships ORDER BY source_id,related_relative_path"
         ):
-            related_id = path_index.get(related_path)
+            related_id = path_index.get((roots.get(source_id), related_path, digest))
             if related_id and relationship != "HASH_COMPANION":
                 union(source_id, related_id)
             explicit_relationships.append({"source_id": source_id,
@@ -150,11 +151,13 @@ def audit_family_lineage(database: sqlite3.Connection) -> dict[str, object]:
     split_by_family: dict[str, set[str]] = defaultdict(set)
     category_counts = Counter()
     allocation_counts = Counter()
+    lineage = {source: group["family_id"] for group in families for source in group["source_ids"]}
     for _source_id, family_id, allocation, category in allocation_rows:
         allocation_counts[allocation] += 1
         category_counts[category] += 1
         if allocation in {"TRAIN_ELIGIBLE", "HELD_OUT_LOCKED"}:
             split_by_family[family_id].add(allocation)
+            split_by_family[lineage[_source_id]].add(allocation)
     family_leaks = sorted(family_id for family_id, splits in split_by_family.items() if len(splits) > 1)
     eligible = [source_id for source_id, decision in latest_source.items()
                 if decision[0] == "APPROVE" and decision[1] == "Reviewed"

@@ -1,0 +1,117 @@
+"""Pin directory components while opening, publishing or removing a child."""
+import os
+import stat
+import secrets
+from contextlib import contextmanager, ExitStack
+from pathlib import Path
+
+
+@contextmanager
+def _windows_directory(path):
+    import ctypes as c
+    from ctypes import wintypes as w
+    k = c.WinDLL("kernel32", use_last_error=True)
+    create = k.CreateFileW
+    create.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+    create.restype = w.HANDLE
+    k.CloseHandle.argtypes = [w.HANDLE]
+    # OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT. Deny delete sharing.
+    h = create(str(path), 0, 3, None, 3, 0x02200000, None)
+    if h == w.HANDLE(-1).value:
+        raise c.WinError(c.get_last_error())
+    try:
+        info = path.lstat()
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or not stat.S_ISDIR(info.st_mode):
+            raise OSError("Untrusted directory")
+        yield
+    finally:
+        k.CloseHandle(h)
+
+
+@contextmanager
+def directory(path, *, create=False, exclusive=False):
+    path = path.absolute()
+    if ".." in path.parts:
+        raise OSError("Parent traversal refused")
+    with ExitStack() as stack:
+        current = Path(path.anchor)
+        fd = None
+        if os.name != "nt":
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            fd = os.open(current, flags)
+            stack.callback(os.close, fd)
+        for name in path.parts[1:]:
+            current /= name
+            child = current if os.name == "nt" else name
+            if create or (exclusive and current == path):
+                try:
+                    os.mkdir(child, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    if exclusive and current == path:
+                        raise
+            if os.name == "nt":
+                stack.enter_context(_windows_directory(current))
+            else:
+                fd = os.open(child, flags, dir_fd=fd)
+                stack.callback(os.close, fd)
+        yield fd
+
+
+def _name(path, fd):
+    return path if fd is None else path.name
+
+
+def read_regular(path, limit):
+    if limit < 0:
+        raise ValueError("Invalid file size limit")
+    with directory(path.parent) as fd:
+        name = _name(path, fd)
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > limit
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise OSError("Expected bounded regular file")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+            actual = os.fstat(stream.fileno())
+            if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(info, actual):
+                raise OSError("File changed while opening")
+            data = stream.read(actual.st_size + 1)
+            if len(data) > limit or len(data) != actual.st_size:
+                raise OSError("Input grew or changed size")
+            return data, actual
+
+
+def publish(target, data, *, stage=False):
+    with directory(target.parent, create=not stage, exclusive=stage) as fd:
+        dest = _name(target, fd)
+        tmp = _name(target.with_name(".pending-" + secrets.token_hex(16)), fd)
+        raw = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(raw, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+                identity = os.fstat(stream.fileno())
+            if not os.path.samestat(identity, os.stat(tmp, dir_fd=fd, follow_symlinks=False)):
+                raise OSError("Publication identity changed")
+            if not stage:
+                os.replace(tmp, dest, src_dir_fd=fd, dst_dir_fd=fd)
+            elif fd is None:
+                os.rename(tmp, dest)  # Windows refuses an existing destination
+            else:
+                os.link(tmp, dest, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+
+
+def remove_verified(target, identity):
+    with directory(target.parent.parent) as root_fd:
+        with directory(target.parent) as fd:
+            name = _name(target, fd)
+            if not os.path.samestat(identity, os.stat(name, dir_fd=fd, follow_symlinks=False)):
+                raise OSError("Rollback identity changed")
+            os.unlink(name, dir_fd=fd)
+        os.rmdir(_name(target.parent, root_fd), dir_fd=root_fd)

@@ -944,6 +944,12 @@ def _review_rows(database: sqlite3.Connection, batch_id: str) -> list[tuple[obje
             for row in rows]
 
 
+def _spreadsheet_cell(value):
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
 def export_review_csv(database: sqlite3.Connection, batch_id: str, output: Path) -> Path:
     if output.exists():
         raise ValueError("Review export already exists; prior exports are never overwritten")
@@ -970,7 +976,7 @@ def export_review_csv(database: sqlite3.Connection, batch_id: str, output: Path)
                           "topic": "Needs review", "maturity": "Needs review",
                           "authority": "Needs review", "confidence": "UNKNOWN",
                           "privacy_status": "Needs review", "canonical_status": "UNRESOLVED"})
-            writer.writerow(value)
+            writer.writerow({key: _spreadsheet_cell(item) for key, item in value.items()})
     return output
 
 
@@ -985,7 +991,7 @@ def export_review_xlsx(database: sqlite3.Connection, batch_id: str, output: Path
     if not rows:
         raise ValueError("Unknown or empty review batch")
     output.parent.mkdir(parents=True, exist_ok=True)
-    workbook = xlsxwriter.Workbook(str(output), {"constant_memory": True})
+    workbook = xlsxwriter.Workbook(str(output), {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False})
     try:
         sheet = workbook.add_worksheet("Review Ledger")
         header = workbook.add_format({"bold": True, "font_color": "white", "bg_color": "#17365D",
@@ -1439,8 +1445,25 @@ DATASET_ALLOCATION_FIELDS = {
 }
 
 
+def _trusted_splits(database):
+    # Declared family IDs may add constraints but cannot split a derived family.
+    from .family_audit import audit_family_lineage
+    families = audit_family_lineage(database)["families"]
+    lineage = {source: group["family_id"] for group in families for source in group["source_ids"]}
+    splits = {}
+    def check(source, allocation):
+        if allocation in {"TRAIN_ELIGIBLE", "HELD_OUT_LOCKED"}:
+            family = lineage.get(source)
+            if not family or splits.setdefault(family, allocation) != allocation:
+                raise ValueError("A derived source family cannot cross the train and held-out boundary")
+    for source, allocation in database.execute("SELECT source_id,allocation FROM archive_dataset_allocations"):
+        check(source, allocation)
+    return check
+
+
 def import_dataset_allocations(database: sqlite3.Connection, input_path: Path) -> int:
     """Append human dataset allocations without granting training execution authority."""
+    check_split = _trusted_splits(database)
     imported = 0
     with input_path.open(encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, start=1):
@@ -1477,6 +1500,7 @@ def import_dataset_allocations(database: sqlite3.Connection, input_path: Path) -
             if value["allocation"] in {"TRAIN_ELIGIBLE", "HELD_OUT_LOCKED"}:
                 if latest[1] != "Reviewed":
                     raise ValueError("Training and held-out allocations require a privacy-reviewed source")
+            check_split(value["source_id"], value["allocation"])
             family_splits = database.execute(
                 "SELECT DISTINCT allocation FROM archive_dataset_allocations WHERE source_family_id=? "
                 "AND allocation IN ('TRAIN_ELIGIBLE','HELD_OUT_LOCKED')",
@@ -1549,6 +1573,7 @@ def export_training_split(database: sqlite3.Connection, train: Path, evaluation:
         "WHERE d.decision_rank=1 AND a.allocation IN ('TRAIN_ELIGIBLE','HELD_OUT_LOCKED') "
         "ORDER BY d.source_id"
     ).fetchall()
+    _trusted_splits(database)
     if len(rows) < 400:
         raise ValueError("At least 400 human-reviewed allocated examples are required for dataset export")
     train_rows, eval_rows = [], []

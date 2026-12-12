@@ -31,7 +31,7 @@ def companion(tmp_path: Path):
         return {"operation": proposal["operation"], "target": proposal["target"],
                 "proposal_sha256": "verified-internally"}
     config = CompanionConfig(tmp_path / "jobs.db", tmp_path / "staging.db", "test-token",
-                             frozenset({"https://app.base44.com"}))
+                             frozenset({"https://app.base44.com"}), staging_pairs=tuple((tmp_path / name, tmp_path / "staging") for name in ("demo.txt", "source.txt")))
     service = CompanionService(config, authorizer=authorize)
     with running(service) as url:
         yield service, calls, url
@@ -115,7 +115,7 @@ def test_execution_cannot_accept_browser_supplied_receipt(companion, tmp_path: P
     assert not Path(plan["staged_path"]).exists()
     status, result = request(url, f"/v1/staging/plans/{plan['plan_id']}/execute", method="POST", body={})
     assert status == 200 and result["status"] == "staged"
-    assert calls == [{"operation":"stage_copy","target":plan["staged_path"],"report_sha256":plan["plan_id"]}]
+    assert calls == [{"operation":"stage_copy","target":plan["staged_path"],"source_path":str(source),"source_sha256":plan["source_sha256"],"staging_root":str(staging_root),"report_sha256":plan["plan_id"]}]
     assert source.read_text(encoding="utf-8") == "synthetic"
 
 
@@ -168,7 +168,7 @@ def connect_db(path: Path):
 def test_expired_plan_fails_before_authorization(tmp_path: Path):
     calls = []
     service = CompanionService(CompanionConfig(tmp_path / "jobs.db", tmp_path / "staging.db", "token",
-                                                plan_ttl_seconds=0), authorizer=lambda proposal: calls.append(proposal))
+                                                staging_pairs=((tmp_path/"source.txt", tmp_path/"root"),), plan_ttl_seconds=0), authorizer=lambda proposal: calls.append(proposal))
     source = tmp_path / "source.txt"; source.write_text("synthetic", encoding="utf-8")
     root = tmp_path / "root"; root.mkdir()
     plan = service.plan({"source_path":str(source), "staging_root":str(root)})
@@ -183,7 +183,7 @@ def test_concurrent_execution_claims_plan_once(tmp_path: Path):
         entered.set(); release.wait(2)
         return {"operation":proposal["operation"], "target":proposal["target"],
                 "proposal_sha256":"verified"}
-    service = CompanionService(CompanionConfig(tmp_path / "jobs.db", tmp_path / "staging.db", "token"),
+    service = CompanionService(CompanionConfig(tmp_path / "jobs.db", tmp_path / "staging.db", "token", staging_pairs=((tmp_path/"source.txt", tmp_path/"root"),)),
                                authorizer=authorize)
     source = tmp_path / "source.txt"; source.write_text("synthetic", encoding="utf-8")
     root = tmp_path / "root"; root.mkdir()
@@ -196,3 +196,13 @@ def test_concurrent_execution_claims_plan_once(tmp_path: Path):
             second.result()
         release.set()
         assert first.result()["status"] == "staged"
+
+
+def test_invalid_token_does_not_use_authorized_quota(tmp_path):
+    config = CompanionConfig(tmp_path/"a", tmp_path/"b", "test-token",
+                             frozenset({"https://app.base44.com"}), rate_limit_per_minute=1)
+    with running(CompanionService(config)) as url:
+        with pytest.raises(HTTPError) as error:
+            request(url, "/v1/health", token="other")
+        assert error.value.code == 401
+        assert request(url, "/v1/health")[0] == 200

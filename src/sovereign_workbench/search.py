@@ -19,6 +19,7 @@ import sys
 from urllib.parse import quote
 from pathlib import Path, PurePosixPath
 
+from .guarded_io import read_regular
 from .extract import extract_text_from_bytes
 from .review_batches import LATEST_DECISION_ORDER
 
@@ -132,19 +133,7 @@ def _read_verified(root: str, relative: str, expected_sha256: str,
             return OUTSIDE_ROOT, None
         if path.stat().st_size > max_bytes:
             return TOO_LARGE, None
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(path, flags)
-        with os.fdopen(descriptor, "rb") as stream:
-            # Read in bounded chunks: a single read(max_bytes + 1) allocates the whole
-            # limit (20 MB by default) for every file, which made searches ~5x slower.
-            parts, total = [], 0
-            while total <= max_bytes:
-                part = stream.read(min(READ_CHUNK_BYTES, max_bytes + 1 - total))
-                if not part:
-                    break
-                parts.append(part)
-                total += len(part)
-            data = b"".join(parts)
+        data, _ = read_regular(path, max_bytes)
     except OSError:
         return UNREADABLE, None
     if len(data) > max_bytes:
@@ -164,7 +153,7 @@ def read_verified_text(root: str, relative: str, expected_sha256: str, *,
     text = None
     if status == VERIFIED:
         text, _ = extract_text_from_bytes(data or b"", PurePosixPath(relative).suffix.casefold(),
-                                          max_chars=sys.maxsize)
+                                          max_chars=min(max_chars + 1, 2_000_000) if PurePosixPath(relative).suffix.casefold() == ".pdf" else sys.maxsize)
         if text is None:
             status = NO_TEXT
         elif text.startswith("\ufeff"):
@@ -244,7 +233,7 @@ def search_archive(database: sqlite3.Connection, query: str, *, limit: int = 50,
             suffix = PurePosixPath(relative).suffix.casefold()
             # The whole verified text is searched. Memory is bounded by max_file_bytes and
             # the extractors' own limits; compressed formats can hold more characters than bytes.
-            text, _ = extract_text_from_bytes(data or b"", suffix, max_chars=sys.maxsize)
+            text, _ = extract_text_from_bytes(data or b"", suffix, max_chars=2_000_000 if suffix == ".pdf" else sys.maxsize)
             if text is None:
                 not_searchable.append({"source_id": source_id, "relative_path": relative,
                                        "intake_root": root, "status": NO_TEXT})
