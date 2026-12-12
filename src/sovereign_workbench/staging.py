@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .adapters import AdapterError, consume_staging_grant
 from .guarded_io import read_regular, publish, remove_verified
 
 import hashlib
@@ -71,6 +72,10 @@ def verify_plan(plan: dict) -> None:
     core = {key:plan[key] for key in required - {"plan_id","staged_path"}}
     domain = b"SOVEREIGN_WORKBENCH_STAGE_PLAN_V2" if retry else b"SOVEREIGN_WORKBENCH_STAGE_PLAN_V1"
     expected = hashlib.sha256(domain + _canonical(core)).hexdigest()
+    for name in ("source_path", "staging_root", "staged_path"):
+        path = Path(plan[name])
+        if not path.is_absolute() or ".." in path.parts:
+            raise StagingError("Staging paths must be absolute without parent traversal")
     root = Path(plan["staging_root"]).resolve(strict=True)
     target = Path(plan["staged_path"])
     if plan["plan_id"] != expected or target != root / expected / Path(plan["source_path"]).name:
@@ -198,15 +203,29 @@ def validate_execution_preconditions(database: sqlite3.Connection, plan: dict) -
         raise StagingError("Retry changed source/root outside its recorded lineage")
 
 
+def staging_proposal(plan: dict, *, rollback: bool = False) -> dict:
+    verify_plan(plan)
+    return {"operation": "rollback_stage_copy" if rollback else "stage_copy",
+            "target": plan["staged_path"], "source_path": plan["source_path"],
+            "source_sha256": plan["source_sha256"], "staging_root": plan["staging_root"],
+            "report_sha256": plan["plan_id"]}
+
+
+def _require_approval(receipt: dict, proposal: dict) -> None:
+    try:
+        consume_staging_grant(receipt, proposal)
+    except AdapterError as exc:
+        raise StagingError(f"Authorization receipt does not bind the requested effect: {exc}") from exc
+
+
 def execute(database: sqlite3.Connection, plan: dict, receipt: dict,
             *, max_bytes: int = 100 * 1024 * 1024) -> dict:
+    plan = dict(plan)
     validate_execution_preconditions(database, plan)
-    if receipt.get("operation") != "stage_copy" or receipt.get("target") != plan["staged_path"] \
-            or receipt.get("proposal_sha256") is None:
-        raise StagingError("Authorization receipt does not bind the staging effect")
+    _require_approval(receipt, staging_proposal(plan))
     encoded = json.dumps(plan, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     # A prior attempt is retained for inspected recovery, never overwritten by
-    # retry. Receipt verification/consumption remains the caller's boundary.
+    # retry.
     receipt_json = json.dumps(receipt, sort_keys=True)
     existing = database.execute(
         "SELECT plan_json,status,receipt_json,rollback_json,rollback_receipt_json "
@@ -329,8 +348,9 @@ def rollback(database: sqlite3.Connection, plan_id: str, receipt: dict) -> dict:
     if not row or row[1] != "staged" or not row[2]:
         raise StagingError("Only a verified staged operation can be rolled back")
     plan, manifest = json.loads(row[0]), json.loads(row[2])
-    if receipt.get("operation") != "rollback_stage_copy" or receipt.get("target") != manifest["staged_path"]:
-        raise StagingError("Authorization receipt does not bind the rollback effect")
+    if plan["plan_id"] != plan_id or manifest["staged_path"] != plan["staged_path"]:
+        raise StagingError("Rollback manifest mismatch")
+    _require_approval(receipt, staging_proposal(plan, rollback=True))
     database.execute("UPDATE staged_operations SET status='rollback_running',rollback_receipt_json=? WHERE plan_id=?",
                      (json.dumps(receipt, sort_keys=True), plan_id)); database.commit()
     target, source = Path(manifest["staged_path"]), Path(manifest["source_path"])

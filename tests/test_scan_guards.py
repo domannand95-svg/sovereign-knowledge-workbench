@@ -2,6 +2,8 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+import stage_signer
+from stage_signer import stage_keys  # noqa: F401
 from sovereign_workbench import companion, package, repository_artifacts, extract
 
 
@@ -101,8 +103,7 @@ def test_stage_uses_verified_snapshot(tmp_path, monkeypatch):
 
     monkeypatch.setattr(staging, "publish", change_before_publish)
     with staging.connect(tmp_path/"db") as db:
-        staging.execute(db, plan, {"operation": "stage_copy", "target": plan["staged_path"],
-                                   "proposal_sha256": "0" * 64})
+        staging.execute(db, plan, stage_signer.grant(plan))
     from pathlib import Path
     assert Path(plan["staged_path"]).read_bytes() == b"authorized"
 

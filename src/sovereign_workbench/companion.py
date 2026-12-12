@@ -23,7 +23,7 @@ from .adapters import AdapterError, request_sovereign_authorization
 from .session_publication import publish as publish_session_file, remove_published
 from .jobs import connect as connect_jobs
 from .reviews import list_candidates, verify_decisions
-from .staging import (StagingError, build_plan, connect as connect_staging,
+from .staging import (StagingError, staging_proposal, build_plan, connect as connect_staging,
                       execute, rollback, status_counts)
 
 CONTRACT_VERSION = "sovereign.workbench.companion.v1"
@@ -138,10 +138,8 @@ class CompanionService:
     def execute(self, plan_id: str, body: dict) -> dict:
         _exact_keys(body, set())
         plan = self._claim_plan(plan_id, "planned", "authorizing")
-        proposal = {"operation": "stage_copy", "target": plan["staged_path"],
-                    "source_path": plan["source_path"], "source_sha256": plan["source_sha256"],
-                    "staging_root": plan["staging_root"], "report_sha256": plan["plan_id"]}
         try:
+            proposal = staging_proposal(plan)
             receipt = self.authorizer(proposal)
             with connect_staging(self.config.staging_db) as database:
                 manifest = execute(database, plan, receipt)
@@ -164,13 +162,11 @@ class CompanionService:
                 held["state"] = "rolling_back"
         try:
             with connect_staging(self.config.staging_db) as database:
-                row = database.execute("SELECT rollback_json FROM staged_operations WHERE plan_id=?",
+                row = database.execute("SELECT rollback_json,plan_json FROM staged_operations WHERE plan_id=?",
                                        (plan_id,)).fetchone()
                 if not row or not row[0]:
                     raise CompanionError(HTTPStatus.NOT_FOUND, "Unknown staged rollback manifest")
-                manifest = json.loads(row[0])
-                proposal = {"operation": "rollback_stage_copy", "target": manifest["staged_path"],
-                            "report_sha256": plan_id}
+                proposal = staging_proposal(json.loads(row[1]), rollback=True)
                 receipt = self.authorizer(proposal)
                 result = rollback(database, plan_id, receipt)
         except Exception:

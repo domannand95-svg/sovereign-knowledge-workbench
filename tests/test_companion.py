@@ -7,6 +7,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pytest
+import stage_signer
+from stage_signer import stage_keys  # noqa: F401
 
 from sovereign_workbench.companion import CompanionConfig, CompanionService, make_handler
 from http.server import ThreadingHTTPServer
@@ -28,8 +30,7 @@ def companion(tmp_path: Path):
     calls = []
     def authorize(proposal):
         calls.append(proposal)
-        return {"operation": proposal["operation"], "target": proposal["target"],
-                "proposal_sha256": "verified-internally"}
+        return stage_signer.sign(proposal)
     config = CompanionConfig(tmp_path / "jobs.db", tmp_path / "staging.db", "test-token",
                              frozenset({"https://app.base44.com"}), staging_pairs=tuple((tmp_path / name, tmp_path / "staging") for name in ("demo.txt", "source.txt")))
     service = CompanionService(config, authorizer=authorize)
@@ -181,8 +182,7 @@ def test_concurrent_execution_claims_plan_once(tmp_path: Path):
     entered, release = Event(), Event()
     def authorize(proposal):
         entered.set(); release.wait(2)
-        return {"operation":proposal["operation"], "target":proposal["target"],
-                "proposal_sha256":"verified"}
+        return stage_signer.sign(proposal)
     service = CompanionService(CompanionConfig(tmp_path / "jobs.db", tmp_path / "staging.db", "token", staging_pairs=((tmp_path/"source.txt", tmp_path/"root"),)),
                                authorizer=authorize)
     source = tmp_path / "source.txt"; source.write_text("synthetic", encoding="utf-8")

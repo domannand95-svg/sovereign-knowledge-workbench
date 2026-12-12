@@ -1,5 +1,6 @@
 """Synthetic retry, receipt and ledger integration contracts; no live services."""
 import ast
+import stage_signer
 from contextlib import redirect_stdout, redirect_stderr
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -26,14 +27,16 @@ class RetryContracts(unittest.TestCase):
         self.source.write_bytes(b'synthetic source\n')
         self.stage_root = self.root / 'stage'
         self.stage_root.mkdir()
+        settings = patch.dict(os.environ, stage_signer.settings(self.root))
+        settings.start()
+        self.addCleanup(settings.stop)
         self.plan = staging.build_plan(self.source, self.stage_root)
         self.path = self.root / 'state.db'
         self.db = staging.connect(self.path)
         self.addCleanup(self.db.close)
 
     def receipt(self, plan):
-        # Direct-module tests exercise binding only, not authenticity.
-        return {'operation':'stage_copy','target':plan['staged_path'],'proposal_sha256':'0'*64}
+        return stage_signer.grant(plan)
 
     def fail_before_publication(self):
         self.source.write_bytes(b'drift')
@@ -72,7 +75,7 @@ class RetryContracts(unittest.TestCase):
         self.assertEqual(self.snapshot(self.plan['plan_id']), before)
         self.assertEqual(Path(child['staged_path']).read_bytes(), self.source.read_bytes())
         with self.assertRaises(staging.StagingError):staging.rollback(self.db, child['plan_id'], {})
-        staging.rollback(self.db, child['plan_id'], {'operation':'rollback_stage_copy','target':child['staged_path']})
+        staging.rollback(self.db, child['plan_id'], stage_signer.grant(child, rollback=True))
         self.assertFalse(Path(child['staged_path']).exists())
         self.assertEqual(self.snapshot(self.plan['plan_id']), before)
         self.assertEqual(self.source.read_bytes(), b'synthetic source\n')
@@ -159,7 +162,7 @@ class RetryContracts(unittest.TestCase):
         def responder(*args, **kwargs):
             proposal=json.loads(kwargs['input']);seen.append(proposal)
             now=datetime.now(timezone.utc)-timedelta(seconds=1)
-            receipt={'contract_version':'sovereign.authorization.receipt.v3','authorized':True,
+            receipt={'contract_version':'sovereign.authorization.receipt.v4','authorized':True,
                 'grant_id':secrets.token_hex(32),'proposal_sha256':hashlib.sha256(kwargs['input']).hexdigest(),
                 'operation':proposal['operation'],'target':proposal['target'],'policy_id':'synthetic-policy',
                 'requester_identity':proposal['requester_identity'],'capability_request_id':secrets.token_hex(32),
@@ -203,16 +206,18 @@ class RetryContracts(unittest.TestCase):
     def test_actual_adapter_rejects_grant_and_nonce_replay(self):
         ledger=self.root/'grants.db';env,responder,seen=self.signed_authorizer(ledger)
         proposal={'operation':'stage_copy','target':'synthetic-target','authorization_nonce':'ab'*32}
+        def consume():
+            receipt = adapters.request_sovereign_authorization(proposal)
+            adapters.consume_staging_grant(receipt, proposal)
         held=[]
         def same(*args,**kwargs):
             if not held:held.append(responder(*args,**kwargs))
             return held[0]
         with patch.dict(os.environ,env,clear=True),patch.object(adapters.subprocess,'run',same):
-            adapters.request_sovereign_authorization(proposal)
-            with self.assertRaisesRegex(adapters.AdapterError,'already consumed'):adapters.request_sovereign_authorization(proposal)
-        # New grant with same nonce also fails the actual ledger's UNIQUE guard.
+            consume()
+            with self.assertRaisesRegex(adapters.AdapterError,'already consumed'):consume()
         with patch.dict(os.environ,env,clear=True),patch.object(adapters.subprocess,'run',responder):
-            with self.assertRaisesRegex(adapters.AdapterError,'already consumed'):adapters.request_sovereign_authorization(proposal)
+            with self.assertRaisesRegex(adapters.AdapterError,'already consumed'):consume()
         with sqlite3.connect(ledger) as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM consumed_grants').fetchone()[0],1)
 
     def test_cli_retry_plan_records_only_and_never_calls_authorizer(self):
@@ -274,11 +279,12 @@ def crash(*args,**kwargs):
     os._exit(73)
 staging.publish=crash
 with staging.connect(Path(sys.argv[1])) as db:
-    staging.execute(db,plan,{'operation':'stage_copy','target':plan['staged_path'],'proposal_sha256':'0'*64})
+    staging.execute(db,plan,json.loads(sys.argv[3]))
 """
         env={'PYTHONPATH':str(Path(staging.__file__).resolve().parents[1])}
+        env.update(stage_signer.settings(self.root))
         if 'SystemRoot' in os.environ:env['SystemRoot']=os.environ['SystemRoot']
-        result=subprocess.run([sys.executable,'-B','-c',script,str(self.path),str(plan_path)],
+        result=subprocess.run([sys.executable,'-B','-c',script,str(self.path),str(plan_path),json.dumps(self.receipt(child))],
                               env=env,capture_output=True,timeout=20,check=False)
         self.assertEqual(result.returncode,73,result.stderr.decode())
         before=self.snapshot(child['plan_id'])
