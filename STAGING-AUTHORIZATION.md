@@ -29,6 +29,14 @@ WB1 remains open. Permission checks cannot establish stable file identity
 between checking a path and using it. Keep directories quiescent and
 exclude untrusted processes running as the same user.
 
+On Windows each directory component is pinned with traverse access while it
+is used, sharing read and write but not delete, so a pinned directory cannot
+be renamed, removed or replaced by a junction. Attributes are read from the
+pinned handle. Later lookups still pass through these pinned paths rather
+than being handle-relative. Locations without traverse access on every
+ancestor are refused. On POSIX the stage check inspects the pinned
+descriptor that receives the copy.
+
 ### Compatibility and limits
 
 Existing group-writable directories (for example mode 0775 under umask 002)

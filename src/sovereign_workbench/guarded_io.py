@@ -18,13 +18,22 @@ def _windows_directory(path):
     create.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
     create.restype = w.HANDLE
     k.CloseHandle.argtypes = [w.HANDLE]
-    # OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT. Deny delete sharing.
-    h = create(str(path), 0, 3, None, 3, 0x02200000, None)
+    k.GetFileInformationByHandle.argtypes = [w.HANDLE, c.c_void_p]
+    k.GetFileInformationByHandle.restype = w.BOOL
+    # FILE_TRAVERSE | FILE_READ_ATTRIBUTES. Windows records share modes only for
+    # opens with data, traverse or delete access, so a zero-access pin denied
+    # nothing. Share read and write, never delete: the directory cannot be
+    # renamed or removed while pinned. OPEN_EXISTING, BACKUP_SEMANTICS |
+    # OPEN_REPARSE_POINT. This does not make later path lookups handle-relative.
+    h = create(str(path), 0x20 | 0x80, 3, None, 3, 0x02200000, None)
     if h == w.HANDLE(-1).value:
         raise c.WinError(c.get_last_error())
     try:
-        info = path.lstat()
-        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or not stat.S_ISDIR(info.st_mode):
+        # Attributes of the pinned object itself, not of whatever the path names now.
+        info = (w.DWORD * 13)()  # BY_HANDLE_FILE_INFORMATION
+        if not k.GetFileInformationByHandle(h, info):
+            raise c.WinError(c.get_last_error())
+        if info[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT or not info[0] & stat.FILE_ATTRIBUTE_DIRECTORY:
             raise OSError("Untrusted directory")
         yield
     finally:
@@ -120,7 +129,7 @@ def publish(target, data, *, stage=False):
         dest = _name(target, fd)
         tmp = _name(target.with_name(".pending-" + secrets.token_hex(16)), fd)
         if stage:
-            private_paths.check_stage(target.parent)
+            private_paths.check_stage(target.parent, fd)
         if stage and os.name == "nt":
             raw = private_paths.create_windows_copy(tmp)
         else:

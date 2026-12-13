@@ -66,11 +66,15 @@ def _verify_owner_acl(entry, user):
         raise PermissionError("Expected protected owner-only access")
 
 
-def check_stage(path):
+def check_stage(path, fd=None):
+    """On POSIX, ``fd`` is the pinned stage descriptor that will be written."""
     check_directory(path)
     if os.name == "nt":
         _verify_owner_acl(*_windows_chain(path))
-    elif path.lstat().st_mode & 0o077:
+        return
+    info = os.fstat(fd) if fd is not None else path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077):
         raise PermissionError("Staging directory must be private")
 
 
