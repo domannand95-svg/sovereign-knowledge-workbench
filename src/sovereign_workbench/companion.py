@@ -278,15 +278,29 @@ def make_handler(service: CompanionService):
                 return False
             return True
 
+        # One failure window per handler class. Saturation limits accounting
+        # only: never change the authentication response or gate a valid token.
+        _auth_failures: deque[float] = deque()
+        _failure_lock = RLock()
+
+        def _reject_auth(self, message: str) -> bool:
+            with self._failure_lock:
+                now = time.monotonic()
+                failures = self._auth_failures
+                while failures and now - failures[0] >= 60:
+                    failures.popleft()
+                if len(failures) < service.config.rate_limit_per_minute:
+                    failures.append(now)
+            self._send(HTTPStatus.UNAUTHORIZED, {"error": message})
+            return False
+
         def _authorized(self) -> bool:
             supplied = self.headers.get("Authorization", "")
             expected = f"Bearer {service.config.token}"
             if not service.token_valid():
-                self._send(HTTPStatus.UNAUTHORIZED, {"error": "Companion token expired; restart required"})
-                return False
+                return self._reject_auth("Companion token expired; restart required")
             if not hmac.compare_digest(supplied, expected):
-                self._send(HTTPStatus.UNAUTHORIZED, {"error": "Valid companion token required"})
-                return False
+                return self._reject_auth("Valid companion token required")
             return True
 
         def _contract_matches(self) -> bool:
