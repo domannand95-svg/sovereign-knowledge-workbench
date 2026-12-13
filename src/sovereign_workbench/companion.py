@@ -10,7 +10,7 @@ import secrets
 import socket
 import sys
 import time
-from collections import defaultdict, deque
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -236,7 +236,10 @@ def _bounded_int(value: object, minimum: int, maximum: int) -> int:
 
 
 def make_handler(service: CompanionService):
-    request_times: dict[str, deque[float]] = defaultdict(deque)
+    # One ceiling for every holder of the shared bearer token. Loopback source
+    # addresses are chosen by the client, so they do not identify independent
+    # clients and are not quota keys. Holds at most rate_limit_per_minute times.
+    request_times: deque[float] = deque()
     rate_lock = RLock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -295,9 +298,8 @@ def make_handler(service: CompanionService):
 
         def _within_rate_limit(self) -> bool:
             now = time.monotonic()
-            client = self.client_address[0]
             with rate_lock:
-                recent = request_times[client]
+                recent = request_times
                 while recent and now - recent[0] >= 60:
                     recent.popleft()
                 if len(recent) >= service.config.rate_limit_per_minute:
