@@ -52,3 +52,11 @@ The companion allows 16 simultaneous connections. Headers and the declared
 POST body share one 10-second input deadline. Authentication does not reset
 it. Incomplete bodies are refused even when their prefix is valid JSON.
 Service work after input completes is outside that deadline.
+
+All holders of the companion's bearer token share one authenticated
+request ceiling (`--rate-limit-per-minute`, default 120). Loopback source
+addresses are chosen by the client and are not treated as separate
+clients. Requests refused before authentication do not count. The token
+gives no per-client identity, so this ceiling cannot stop one token holder
+from using the whole allowance; separating clients would need distinct
+credentials.
