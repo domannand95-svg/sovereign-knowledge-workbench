@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from .guarded_io import read_regular
+
 import hashlib
 import mimetypes
 import os
 from collections import defaultdict
 from pathlib import Path
 
-from .extract import extract_text
+from .extract import extract_text_from_bytes
 from .model import FileRecord
 
 
@@ -52,11 +54,9 @@ def scan_files(
                 extraction_status="skipped_size_limit",
             ))
             continue
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-        text, status = extract_text(path)
+        data, stat = read_regular(path, max_file_bytes)
+        digest = hashlib.sha256(data)
+        text, status = extract_text_from_bytes(data, path.suffix)
         records.append(FileRecord(
             relative_path=path.relative_to(root).as_posix(),
             sha256=digest.hexdigest(),

@@ -1,19 +1,22 @@
 from __future__ import annotations
 
+from .http_limits import body_length
+
 import argparse
 import hmac
 import json
 import os
 import secrets
+import socket
 import sys
 import time
-from collections import defaultdict, deque
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _HTTPServer
 from pathlib import Path
-from threading import RLock
+from threading import BoundedSemaphore, RLock, Timer
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
@@ -21,10 +24,45 @@ from .adapters import AdapterError, request_sovereign_authorization
 from .session_publication import publish as publish_session_file, remove_published
 from .jobs import connect as connect_jobs
 from .reviews import list_candidates, verify_decisions
-from .staging import (StagingError, build_plan, connect as connect_staging,
+from .staging import (StagingError, staging_proposal, build_plan, connect as connect_staging,
                       execute, rollback, status_counts)
 
 CONTRACT_VERSION = "sovereign.workbench.companion.v1"
+
+
+class ThreadingHTTPServer(_HTTPServer):
+    """Bound accepted sockets before ThreadingMixIn can allocate workers."""
+
+    connection_limit = 16
+    request_timeout = 10.0
+
+    def __init__(self, *args, **kwargs):
+        self._slots = BoundedSemaphore(self.connection_limit)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.settimeout(0.1)
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\n"
+                                b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(self.request_timeout)
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 class CompanionError(RuntimeError):
@@ -43,6 +81,8 @@ class CompanionConfig:
     token_ttl_seconds: int = 8 * 60 * 60
     rate_limit_per_minute: int = 120
 
+    staging_pairs: tuple[tuple[Path, Path], ...] = ()
+
     def __post_init__(self) -> None:
         for origin in self.allowed_origins:
             parsed = urlparse(origin)
@@ -60,6 +100,8 @@ class CompanionService:
     plans: dict[str, dict] = field(default_factory=dict)
     started_at: float = field(default_factory=time.monotonic)
     lock: RLock = field(default_factory=RLock)
+    _preview_slot: BoundedSemaphore = field(default_factory=lambda: BoundedSemaphore(1),
+                                            init=False, repr=False)
 
     def token_valid(self) -> bool:
         return time.monotonic() - self.started_at < self.config.token_ttl_seconds
@@ -99,15 +141,25 @@ class CompanionService:
     def plan(self, body: dict) -> dict:
         _exact_keys(body, {"source_path", "staging_root"},
                     optional={"max_bytes"})
-        plan = build_plan(Path(body["source_path"]), Path(body["staging_root"]),
-                          max_bytes=_bounded_int(body.get("max_bytes", 100 * 1024 * 1024), 1, 1024 ** 3))
-        with self.lock:
-            self.plans[plan["plan_id"]] = {
-                "plan": plan, "created_at": time.monotonic(), "state": "planned",
-            }
-        self._audit("plan_created", plan_id=plan["plan_id"],
-                    detail={"source_sha256": plan["source_sha256"], "authority": "none"})
-        return plan
+        pair = (Path(body["source_path"]), Path(body["staging_root"]))
+        if not all(p.is_absolute() and ".." not in p.parts for p in pair) or not any(
+                tuple(map(str, pair)) == tuple(map(str, allowed)) for allowed in self.config.staging_pairs):
+            raise CompanionError(HTTPStatus.FORBIDDEN, "Source and destination not approved locally")
+        ceiling = 100 * 1024 * 1024
+        limit = _bounded_int(body.get("max_bytes", ceiling), 1, ceiling)
+        if not self._preview_slot.acquire(blocking=False):
+            raise CompanionError(HTTPStatus.TOO_MANY_REQUESTS, "Another preview is in progress")
+        try:
+            plan = build_plan(*pair, max_bytes=limit)
+            with self.lock:
+                self.plans[plan["plan_id"]] = {
+                    "plan": plan, "created_at": time.monotonic(), "state": "planned",
+                }
+            self._audit("plan_created", plan_id=plan["plan_id"],
+                        detail={"source_sha256": plan["source_sha256"], "authority": "none"})
+            return plan
+        finally:
+            self._preview_slot.release()
 
     def _claim_plan(self, plan_id: str, expected: str, claimed: str) -> dict:
         with self.lock:
@@ -130,9 +182,8 @@ class CompanionService:
     def execute(self, plan_id: str, body: dict) -> dict:
         _exact_keys(body, set())
         plan = self._claim_plan(plan_id, "planned", "authorizing")
-        proposal = {"operation": "stage_copy", "target": plan["staged_path"],
-                    "report_sha256": plan["plan_id"]}
         try:
+            proposal = staging_proposal(plan)
             receipt = self.authorizer(proposal)
             with connect_staging(self.config.staging_db) as database:
                 manifest = execute(database, plan, receipt)
@@ -155,13 +206,11 @@ class CompanionService:
                 held["state"] = "rolling_back"
         try:
             with connect_staging(self.config.staging_db) as database:
-                row = database.execute("SELECT rollback_json FROM staged_operations WHERE plan_id=?",
+                row = database.execute("SELECT rollback_json,plan_json FROM staged_operations WHERE plan_id=?",
                                        (plan_id,)).fetchone()
                 if not row or not row[0]:
                     raise CompanionError(HTTPStatus.NOT_FOUND, "Unknown staged rollback manifest")
-                manifest = json.loads(row[0])
-                proposal = {"operation": "rollback_stage_copy", "target": manifest["staged_path"],
-                            "report_sha256": plan_id}
+                proposal = staging_proposal(json.loads(row[1]), rollback=True)
                 receipt = self.authorizer(proposal)
                 result = rollback(database, plan_id, receipt)
         except Exception:
@@ -187,11 +236,40 @@ def _bounded_int(value: object, minimum: int, maximum: int) -> int:
 
 
 def make_handler(service: CompanionService):
-    request_times: dict[str, deque[float]] = defaultdict(deque)
+    # One ceiling for every holder of the shared bearer token. Loopback source
+    # addresses are chosen by the client, so they do not identify independent
+    # clients and are not quota keys. Holds at most rate_limit_per_minute times.
+    request_times: deque[float] = deque()
     rate_lock = RLock()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "SovereignWorkbenchCompanion/1"
+
+        def _finish_input(self):
+            self._deadline.cancel()
+            self._deadline.join()
+            if self._expired or time.monotonic() >= self._expires_at:
+                raise CompanionError(HTTPStatus.REQUEST_TIMEOUT, "Input deadline exceeded")
+
+        def _expire_input(self):
+            self._expired = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        def handle_one_request(self):
+            # One elapsed budget for headers and body, including active reads.
+            timeout = getattr(self.server, "request_timeout", 10.0)
+            self._expired = False
+            self._expires_at = time.monotonic() + timeout
+            self._deadline = Timer(timeout, self._expire_input)
+            self._deadline.daemon = True
+            self._deadline.start()
+            try:
+                super().handle_one_request()
+            finally:
+                self._deadline.cancel()
 
         def _cors(self) -> bool:
             origin = self.headers.get("Origin")
@@ -220,9 +298,8 @@ def make_handler(service: CompanionService):
 
         def _within_rate_limit(self) -> bool:
             now = time.monotonic()
-            client = self.client_address[0]
             with rate_lock:
-                recent = request_times[client]
+                recent = request_times
                 while recent and now - recent[0] >= 60:
                     recent.popleft()
                 if len(recent) >= service.config.rate_limit_per_minute:
@@ -234,15 +311,19 @@ def make_handler(service: CompanionService):
 
         def _body(self) -> dict:
             try:
-                size = int(self.headers.get("Content-Length", "0"))
+                size = body_length(self.headers)
             except ValueError as exc:
                 raise CompanionError(HTTPStatus.BAD_REQUEST, "Invalid content length") from exc
             if size > 64 * 1024:
                 raise CompanionError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large")
-            if size == 0:
+            data = self.rfile.read(size) if size else b""
+            self._finish_input()
+            if len(data) != size:
+                raise CompanionError(HTTPStatus.BAD_REQUEST, "Incomplete request body")
+            if not size:
                 return {}
             try:
-                value = json.loads(self.rfile.read(size))
+                value = json.loads(data)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise CompanionError(HTTPStatus.BAD_REQUEST, "Malformed JSON") from exc
             if not isinstance(value, dict):
@@ -283,12 +364,16 @@ def make_handler(service: CompanionService):
             raise CompanionError(HTTPStatus.NOT_FOUND, "Unknown companion endpoint")
 
         def _handle(self) -> None:
-            if (not self._within_rate_limit() or not self._cors()
-                    or not self._contract_matches() or not self._authorized()):
+            if (not self._cors()
+                    or not self._contract_matches() or not self._authorized() or not self._within_rate_limit()):
                 return
             try:
+                if self.command == "GET":
+                    self._finish_input()
                 status, payload = self._dispatch()
             except (CompanionError, AdapterError, StagingError, OSError, ValueError) as exc:
+                if self._expired:
+                    return  # Timer already shut down the socket.
                 status = exc.status if isinstance(exc, CompanionError) else HTTPStatus.BAD_REQUEST
                 self._send(status, {"error": str(exc)})
                 return
@@ -322,6 +407,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--plan-ttl-seconds", type=int, default=300)
     result.add_argument("--token-ttl-seconds", type=int, default=8 * 60 * 60)
     result.add_argument("--rate-limit-per-minute", type=int, default=120)
+    result.add_argument("--allow-stage", nargs=2, type=Path, action="append", default=[], metavar=("SOURCE", "ROOT"))
     result.add_argument("--session-file", type=Path)
     return result
 
@@ -350,6 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     token = secrets.token_urlsafe(32)
     config = CompanionConfig(
         args.state_db, args.staging_db, token, frozenset(args.allow_origin),
+        staging_pairs=tuple((src.absolute(), root.absolute()) for src, root in args.allow_stage),
         plan_ttl_seconds=_bounded_int(args.plan_ttl_seconds, 30, 3600),
         token_ttl_seconds=_bounded_int(args.token_ttl_seconds, 300, 24 * 60 * 60),
         rate_limit_per_minute=_bounded_int(args.rate_limit_per_minute, 10, 600),

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .guarded_io import read_regular
+
 import hashlib
 import json
 import sqlite3
@@ -17,16 +19,12 @@ def _now() -> str:
 
 
 def _file_hash(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return hashlib.sha256(read_regular(path, 100 * 1024 * 1024)[0]).hexdigest()
 
 
 def route_repository_artifact(
     database: sqlite3.Connection, *, source_id: str, source_sha256: str,
-    repository_name: str, canonical_path: Path, relationship: str,
+    repository_name: str, canonical_path: Path, repository_root: Path, relationship: str,
     reviewer: str, reason: str,
 ) -> str:
     if relationship not in RELATIONSHIPS:
@@ -38,7 +36,9 @@ def route_repository_artifact(
     ).fetchone()
     if not source or source[0] != source_sha256:
         raise ValueError("Archive source hash mismatch")
-    resolved = canonical_path.resolve(strict=True)
+    resolved = canonical_path.absolute()
+    if not resolved.is_relative_to(repository_root.absolute()) or ".." in resolved.parts:
+        raise ValueError("Canonical file outside approved repository")
     canonical_sha256 = _file_hash(resolved)
     value = {"contract_version": "sovereign.workbench.repository-artifact-route.v1",
              "source_id": source_id, "source_sha256": source_sha256,

@@ -2,12 +2,13 @@ import json
 from pathlib import Path
 
 import pytest
+import stage_signer
+from stage_signer import stage_keys  # noqa: F401
 
 from sovereign_workbench.staging import StagingError, build_plan, connect, execute, recover, rollback, verify_plan
 
 
-def _receipt(plan):
-    return {"operation":"stage_copy", "target":plan["staged_path"], "proposal_sha256":"0" * 64}
+_receipt = stage_signer.grant
 
 
 def test_staging_copies_and_verifies_without_mutating_source(tmp_path: Path):
@@ -68,7 +69,7 @@ def test_rollback_requires_separate_binding_and_preserves_source(tmp_path: Path)
         with pytest.raises(StagingError, match="does not bind"):
             rollback(database, plan["plan_id"], {"operation":"rollback_stage_copy", "target":"wrong"})
         result = rollback(database, plan["plan_id"],
-                          {"operation":"rollback_stage_copy", "target":plan["staged_path"]})
+                          stage_signer.grant(plan, rollback=True))
         assert result["status"] == "rolled_back"
         assert source.read_text(encoding="utf-8") == "original"
         assert not Path(plan["staged_path"]).exists()

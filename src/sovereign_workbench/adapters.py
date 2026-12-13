@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .private_paths import connect_state
+
 import json
 import hashlib
 import os
@@ -20,7 +22,14 @@ class AdapterError(RuntimeError):
 
 
 def _receipt_payload(receipt: dict) -> bytes:
-    value = bytearray(b"SOVEREIGN_AUTHORIZATION_RECEIPT_V3")
+    if receipt.get("contract_version") == "sovereign.authorization.receipt.v4":
+        decision = receipt.get("authorized")
+        if type(decision) is not bool:
+            raise AdapterError("A boolean authorization decision is required")
+        value = bytearray(b"SOVEREIGN_AUTHORIZATION_RECEIPT_V4")
+        value.append(int(decision))
+    else:
+        value = bytearray(b"SOVEREIGN_AUTHORIZATION_RECEIPT_V3")
     for name in ("grant_id", "proposal_sha256", "operation", "target", "policy_id",
                  "requester_identity", "capability_request_id", "authorization_nonce",
                  "issued_at", "expires_at"):
@@ -98,7 +107,7 @@ def request_sovereign_authorization(proposal: dict) -> dict:
     proposal_bytes = json.dumps(
         bounded_proposal, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
-    proposal_digest = hashlib.sha256(proposal_bytes).hexdigest()
+
     completed = subprocess.run(
         shlex.split(raw_command), input=proposal_bytes,
         capture_output=True, timeout=30, check=False,
@@ -109,10 +118,41 @@ def request_sovereign_authorization(proposal: dict) -> dict:
         receipt = json.loads(completed.stdout.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AdapterError("Sovereign authorizer returned malformed output") from exc
+    _verify_grant(receipt, bounded_proposal)
+    # Staging consumes its grant at the effect boundary, including direct callers.
+    if bounded_proposal["operation"] not in STAGING_OPERATIONS:
+        _consume(receipt)
+    return receipt
+
+
+STAGING_OPERATIONS = {"stage_copy", "rollback_stage_copy"}
+
+
+def consume_staging_grant(receipt: dict, proposal: dict) -> None:
+    if not isinstance(receipt, dict) or proposal.get("operation") not in STAGING_OPERATIONS:
+        raise AdapterError("Invalid staging decision")
+    bounded = dict(proposal, requester_identity=os.environ.get("SKW_REQUESTER_ID"),
+                   authorization_nonce=receipt.get("authorization_nonce"))
+    _verify_grant(receipt, bounded)
+    _consume(receipt)
+
+
+def _verify_grant(receipt: dict, bounded_proposal: dict) -> None:
+    requester_identity = os.environ.get("SKW_REQUESTER_ID")
+    staging = bounded_proposal["operation"] in STAGING_OPERATIONS
+    version = "sovereign.authorization.receipt.v4" if staging else "sovereign.authorization.receipt.v3"
+    encoded = json.dumps(bounded_proposal, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":")).encode("utf-8")
+    proposal_digest = hashlib.sha256(encoded).hexdigest()
     if (
-        receipt.get("contract_version") != "sovereign.authorization.receipt.v3"
+        not isinstance(receipt, dict)
+        or not requester_identity
+        or not isinstance(receipt.get("authorization_nonce"), str)
+        or not receipt["authorization_nonce"]
+        or receipt.get("contract_version") != version
         or receipt.get("authorized") is not True
-        or not receipt.get("grant_id")
+        or not isinstance(receipt.get("grant_id"), str)
+        or not receipt["grant_id"]
         or receipt.get("proposal_sha256") != proposal_digest
         or receipt.get("operation") != bounded_proposal.get("operation")
         or receipt.get("target") != bounded_proposal.get("target")
@@ -142,10 +182,13 @@ def request_sovereign_authorization(proposal: dict) -> dict:
             raise ValueError("lifetime too broad")
     except (KeyError, TypeError, ValueError) as exc:
         raise AdapterError("Sovereign receipt is expired or has an invalid lifetime") from exc
+
+
+def _consume(receipt: dict) -> None:
     ledger_path = os.environ.get("SKW_GRANT_LEDGER")
     if not ledger_path:
         raise AdapterError("SKW_GRANT_LEDGER is required for atomic one-time grant consumption")
-    with sqlite3.connect(ledger_path) as ledger:
+    with connect_state(ledger_path) as ledger:
         ledger.execute("CREATE TABLE IF NOT EXISTS consumed_grants(grant_id TEXT PRIMARY KEY, authorization_nonce TEXT UNIQUE, receipt_json TEXT NOT NULL DEFAULT '{}', consumed_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         columns = {row[1] for row in ledger.execute("PRAGMA table_info(consumed_grants)")}
         if "authorization_nonce" not in columns:
@@ -160,4 +203,3 @@ def request_sovereign_authorization(proposal: dict) -> dict:
             ledger.commit()
         except sqlite3.IntegrityError as exc:
             raise AdapterError("Sovereign grant or authorization nonce was already consumed") from exc
-    return receipt

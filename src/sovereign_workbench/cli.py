@@ -13,7 +13,7 @@ from .jobs import connect, enqueue, failed_jobs, run_pending, status_counts
 from .roles import RolePolicyError, evaluate_tool_eligibility, load_role_policy
 from .reviews import admit_completed, decide, list_candidates, verify_decisions
 from .scheduler import connect_schedule, enqueue_schedule, load_workers, run_pending_schedule, run_schedule, schedule_counts
-from .staging import (StagingError, build_plan as build_stage_plan, connect as connect_staging,
+from .staging import (StagingError, staging_proposal, build_plan as build_stage_plan, connect as connect_staging,
                       execute as execute_stage, recover as recover_staging, rollback as rollback_stage,
                       status_counts as staging_status_counts, prepare_retry, validate_execution_preconditions)
 from .review_batches import (admit as admit_review_sources, connect as connect_review_batches,
@@ -272,6 +272,7 @@ def parser() -> argparse.ArgumentParser:
     repository_route = commands.add_parser(
         "archive-repository-route", help="Append a hash-bound repository-artifact route")
     repository_route.add_argument("source_id"); repository_route.add_argument("source_sha256")
+    repository_route.add_argument("--repository-root", type=Path, required=True)
     repository_route.add_argument("repository_name"); repository_route.add_argument("canonical_path", type=Path)
     repository_route.add_argument("relationship", choices=["SUPERSEDED_REPOSITORY_COPY",
                                                            "REPOSITORY_PROVENANCE_COPY",
@@ -361,20 +362,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "stage-execute":
             plan = json.loads(args.plan.read_text(encoding="utf-8"))
+            proposal = staging_proposal(plan)
+            if args.state_db.exists():
+                with connect_staging(args.state_db) as database:
+                    validate_execution_preconditions(database, plan)
+            elif plan["contract_version"] == "sovereign.workbench.stage-plan.v2":
+                raise StagingError("Retry requires an existing staging journal")
+            receipt = request_sovereign_authorization(proposal)
             with connect_staging(args.state_db) as database:
-                validate_execution_preconditions(database, plan)
-                receipt = request_sovereign_authorization({"operation":"stage_copy",
-                    "target":plan.get("staged_path"), "report_sha256":plan.get("plan_id")})
                 print(json.dumps(execute_stage(database, plan, receipt,
                     max_bytes=args.max_file_mb * 1024 * 1024), sort_keys=True))
             return 0
         if args.command == "stage-rollback":
+            if not args.state_db.exists():
+                raise StagingError("Unknown staged rollback manifest")
             with connect_staging(args.state_db) as database:
-                row = database.execute("SELECT rollback_json FROM staged_operations WHERE plan_id=?", (args.plan_id,)).fetchone()
+                row = database.execute("SELECT rollback_json,plan_json FROM staged_operations WHERE plan_id=?", (args.plan_id,)).fetchone()
                 if not row or not row[0]: raise StagingError("Unknown staged rollback manifest")
-                manifest = json.loads(row[0])
-                receipt = request_sovereign_authorization({"operation":"rollback_stage_copy",
-                    "target":manifest["staged_path"], "report_sha256":args.plan_id})
+                receipt = request_sovereign_authorization(staging_proposal(json.loads(row[1]), rollback=True))
                 print(json.dumps(rollback_stage(database, args.plan_id, receipt), sort_keys=True))
             return 0
         if args.command == "stage-recover":
@@ -653,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
             with connect_review_batches(args.state_db) as database:
                 route_id = route_repository_artifact(
                     database, source_id=args.source_id, source_sha256=args.source_sha256,
-                    repository_name=args.repository_name, canonical_path=args.canonical_path,
+                    repository_name=args.repository_name, canonical_path=args.canonical_path, repository_root=args.repository_root,
                     relationship=args.relationship, reviewer=args.reviewer, reason=args.reason)
                 print(json.dumps({"route_id": route_id, "authority": "none",
                                   "movement_authority": "not_authorized"}, sort_keys=True))
@@ -717,7 +722,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise AdapterError("Writing a review package requires --authorize-output and a configured Sovereign authorizer")
             request_sovereign_authorization({
                 "operation": "write_review_package",
-                "target": str(args.output.resolve()),
+                "target": str(args.output.absolute()),
                 "report_sha256": package["report_sha256"],
             })
             write_review_package(package, args.output)
