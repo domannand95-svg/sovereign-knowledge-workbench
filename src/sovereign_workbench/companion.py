@@ -242,16 +242,25 @@ def make_handler(service: CompanionService):
     class Handler(BaseHTTPRequestHandler):
         server_version = "SovereignWorkbenchCompanion/1"
 
-        def _expire_headers(self):
+        def _finish_input(self):
+            self._deadline.cancel()
+            self._deadline.join()
+            if self._expired or time.monotonic() >= self._expires_at:
+                raise CompanionError(HTTPStatus.REQUEST_TIMEOUT, "Input deadline exceeded")
+
+        def _expire_input(self):
+            self._expired = True
             try:
                 self.connection.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
 
         def handle_one_request(self):
-            # Also limit elapsed header time for clients that never go idle.
-            self._deadline = Timer(getattr(self.server, "request_timeout", 10.0),
-                                   self._expire_headers)
+            # One elapsed budget for headers and body, including active reads.
+            timeout = getattr(self.server, "request_timeout", 10.0)
+            self._expired = False
+            self._expires_at = time.monotonic() + timeout
+            self._deadline = Timer(timeout, self._expire_input)
             self._deadline.daemon = True
             self._deadline.start()
             try:
@@ -305,10 +314,14 @@ def make_handler(service: CompanionService):
                 raise CompanionError(HTTPStatus.BAD_REQUEST, "Invalid content length") from exc
             if size > 64 * 1024:
                 raise CompanionError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large")
-            if size == 0:
+            data = self.rfile.read(size) if size else b""
+            self._finish_input()
+            if len(data) != size:
+                raise CompanionError(HTTPStatus.BAD_REQUEST, "Incomplete request body")
+            if not size:
                 return {}
             try:
-                value = json.loads(self.rfile.read(size))
+                value = json.loads(data)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise CompanionError(HTTPStatus.BAD_REQUEST, "Malformed JSON") from exc
             if not isinstance(value, dict):
@@ -352,10 +365,13 @@ def make_handler(service: CompanionService):
             if (not self._cors()
                     or not self._contract_matches() or not self._authorized() or not self._within_rate_limit()):
                 return
-            self._deadline.cancel()
             try:
+                if self.command == "GET":
+                    self._finish_input()
                 status, payload = self._dispatch()
             except (CompanionError, AdapterError, StagingError, OSError, ValueError) as exc:
+                if self._expired:
+                    return  # Timer already shut down the socket.
                 status = exc.status if isinstance(exc, CompanionError) else HTTPStatus.BAD_REQUEST
                 self._send(status, {"error": str(exc)})
                 return

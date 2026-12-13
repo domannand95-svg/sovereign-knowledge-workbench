@@ -28,3 +28,19 @@ change permissions on existing user files.
 WB1 remains open. Permission checks cannot establish stable file identity
 between checking a path and using it. Keep directories quiescent and
 exclude untrusted processes running as the same user.
+
+### Compatibility and limits
+
+Existing group-writable directories (for example mode 0775 under umask 002)
+and Windows paths containing reparse points (including some OneDrive layouts)
+can be refused. Older staging copies may fail rollback if their permissions
+do not meet the new checks. Inspect them separately before upgrading.
+
+Search uses a separate path-based read-only database opener. It does not
+apply the state writer's trust checks. Its Windows fallback enables SQLite
+query-only mode after opening. Use trusted locations even for search.
+
+The companion allows 16 simultaneous connections. Headers and the declared
+POST body share one 10-second input deadline. Authentication does not reset
+it. Incomplete bodies are refused even when their prefix is valid JSON.
+Service work after input completes is outside that deadline.

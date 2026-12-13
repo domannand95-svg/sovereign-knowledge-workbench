@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {"title": "Sovereign Workbench Companion", "version": "1.0.0"},
   "servers": [{"url": "http://127.0.0.1:8765"}],
-  "x-connection-limits": {"concurrent": 16, "headerSeconds": 10, "idleSeconds": 10, "overloadStatus": 503},
+  "x-connection-limits": {"concurrent": 16, "headerSeconds": 10, "headersAndBodySeconds": 10, "idleSeconds": 10, "overloadStatus": 503},
   "x-governance": {"contractVersion": "sovereign.workbench.companion.v1", "authority": "none", "browserReceiptsAllowed": false, "executionAuthorization": "local-companion-only", "sourceMutationAllowed": false},
   "components": {
     "securitySchemes": {"companionToken": {"type": "http", "scheme": "bearer"}},
