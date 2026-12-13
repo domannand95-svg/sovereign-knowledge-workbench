@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .private_paths import connect_state
+
 import hashlib
 import json
 import sqlite3
@@ -34,8 +36,7 @@ def _now() -> str:
 
 
 def connect(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    database = sqlite3.connect(path)
+    database = connect_state(path)
     database.executescript(SCHEMA)
     columns = {row[1] for row in database.execute("PRAGMA table_info(jobs)")}
     if "max_bytes" not in columns:

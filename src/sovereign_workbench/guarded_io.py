@@ -6,6 +6,8 @@ import secrets
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
+from . import private_paths
+
 
 @contextmanager
 def _windows_directory(path):
@@ -46,7 +48,10 @@ def directory(path, *, create=False, exclusive=False):
             child = current if os.name == "nt" else name
             if create or (exclusive and current == path):
                 try:
-                    os.mkdir(child, 0o700, dir_fd=fd)
+                    if exclusive and os.name == "nt":
+                        private_paths.make_windows_stage(child)
+                    else:
+                        os.mkdir(child, 0o700, dir_fd=fd)
                 except FileExistsError:
                     if exclusive and current == path:
                         raise
@@ -109,10 +114,17 @@ def hash_regular(path, limit):
 
 
 def publish(target, data, *, stage=False):
+    if stage:
+        private_paths.check_directory(target.parent.parent)
     with directory(target.parent, create=not stage, exclusive=stage) as fd:
         dest = _name(target, fd)
         tmp = _name(target.with_name(".pending-" + secrets.token_hex(16)), fd)
-        raw = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600, dir_fd=fd)
+        if stage:
+            private_paths.check_stage(target.parent)
+        if stage and os.name == "nt":
+            raw = private_paths.create_windows_copy(tmp)
+        else:
+            raw = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600, dir_fd=fd)
         try:
             with os.fdopen(raw, "wb") as stream:
                 stream.write(data)
@@ -135,6 +147,8 @@ def publish(target, data, *, stage=False):
 
 
 def remove_verified(target, identity):
+    private_paths.check_directory(target.parent.parent)
+    private_paths.check_copy(target)
     with directory(target.parent.parent) as root_fd:
         with directory(target.parent) as fd:
             name = _name(target, fd)

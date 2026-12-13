@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .private_paths import connect_state
+
 import hashlib
 import json
 import sqlite3
@@ -460,8 +462,7 @@ SUMMARY_SQL = ("CASE WHEN COALESCE(c.model_summary,'')='' THEN '' "
 
 
 def connect(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    database = sqlite3.connect(path)
+    database = connect_state(path)
     database.execute("PRAGMA foreign_keys=ON")
     database.execute("PRAGMA journal_mode=WAL")
     database.executescript(SCHEMA)

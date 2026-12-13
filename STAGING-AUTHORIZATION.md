@@ -9,3 +9,22 @@ The existing Sovereign OS v3 signer is incompatible with staging in this branch.
 ## Proposed staging receipt v4
 
 For stage_copy and rollback_stage_copy use contract_version sovereign.authorization.receipt.v4. Sign the ASCII domain SOVEREIGN_AUTHORIZATION_RECEIPT_V4, one byte 0x01 for approval or 0x00 for denial, and the existing v3 sequence of length-prefixed fields. The JSON authorized field must be a boolean. The proposal digest is SHA-256 of compact sorted UTF-8 JSON including operation, target, source_path, source_sha256, staging_root, report_sha256 (plan ID), requester_identity and authorization_nonce. A grant for one operation is never a rollback grant. Use a persistent, protected SKW_GRANT_LEDGER shared by the clients.
+
+## Local filesystem prerequisites
+
+Use a dedicated directory owned by the operator, with no writable access for
+other users. The state database, staging journal, grant ledger and their
+SQLite sidecars need trusted parents and single-link regular files. Use a
+private staging root. Windows trusts the operator, SYSTEM, administrators
+and TrustedInstaller. On POSIX, trusted root-owned sticky ancestors such as
+/tmp are allowed above a user-owned directory.
+
+New staging subdirectories and copies are private at creation (protected
+operator-only DACL on Windows, including Python 3.11 and 3.12, or modes no
+broader than 0700 and 0600 on POSIX). Legacy copies with different permissions
+can be refused on rollback. Inspect these separately. Workbench does not
+change permissions on existing user files.
+
+WB1 remains open. Permission checks cannot establish stable file identity
+between checking a path and using it. Keep directories quiescent and
+exclude untrusted processes running as the same user.

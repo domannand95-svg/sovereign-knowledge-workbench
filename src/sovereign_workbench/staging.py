@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .private_paths import check_directory, check_copy, connect_state
+
 from .adapters import AdapterError, consume_staging_grant
 from .guarded_io import hash_regular, read_regular, publish, remove_verified
 
@@ -43,6 +45,7 @@ def build_plan(source: Path, staging_root: Path, *, max_bytes: int = 100 * 1024 
     root = staging_root.absolute()
     if source.is_symlink() or not source.is_file() or not root.is_dir():
         raise StagingError("Source and staging root must be regular contained objects")
+    check_directory(root)
     source_hash, size = _hash_file(source, max_bytes)
     core = {"contract_version":"sovereign.workbench.stage-plan.v1", "operation":"stage_copy",
             "source_path":str(source), "source_sha256":source_hash, "source_size":size,
@@ -75,15 +78,15 @@ def verify_plan(plan: dict) -> None:
         path = Path(plan[name])
         if not path.is_absolute() or ".." in path.parts:
             raise StagingError("Staging paths must be absolute without parent traversal")
-    root = Path(plan["staging_root"]).resolve(strict=True)
+    root = Path(plan["staging_root"])
+    check_directory(root)
     target = Path(plan["staged_path"])
     if plan["plan_id"] != expected or target != root / expected / Path(plan["source_path"]).name:
         raise StagingError("Staging plan identity or containment mismatch")
 
 
 def connect(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    database = sqlite3.connect(path)
+    database = connect_state(path)
     database.executescript(SCHEMA)
     columns = {row[1] for row in database.execute("PRAGMA table_info(staged_operations)")}
     if "rollback_receipt_json" not in columns:
@@ -349,7 +352,9 @@ def rollback(database: sqlite3.Connection, plan_id: str, receipt: dict) -> dict:
     plan, manifest = json.loads(row[0]), json.loads(row[2])
     if plan["plan_id"] != plan_id or manifest["staged_path"] != plan["staged_path"]:
         raise StagingError("Rollback manifest mismatch")
-    _require_approval(receipt, staging_proposal(plan, rollback=True))
+    proposal = staging_proposal(plan, rollback=True)
+    check_copy(Path(plan["staged_path"]))
+    _require_approval(receipt, proposal)
     database.execute("UPDATE staged_operations SET status='rollback_running',rollback_receipt_json=? WHERE plan_id=?",
                      (json.dumps(receipt, sort_keys=True), plan_id)); database.commit()
     target, source = Path(manifest["staged_path"]), Path(manifest["source_path"])

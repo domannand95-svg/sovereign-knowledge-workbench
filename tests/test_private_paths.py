@@ -93,3 +93,18 @@ def test_stage_private_on_creation_under_readable_root(tmp_path):
     else:
         assert all(stat.S_IMODE(path.stat().st_mode) & 0o077 == 0
                    for path in [output.parent, output])
+
+
+def test_sqlite_closing_last_connection_can_remove_wal(tmp_path, monkeypatch):
+    from sovereign_workbench import private_paths
+    wal = tmp_path / "db-wal"
+    wal.touch()
+    original = private_paths._check_file
+
+    def close_writer(path, **kwargs):
+        if path == wal:
+            wal.unlink()
+        original(path, **kwargs)
+
+    monkeypatch.setattr(private_paths, "_check_file", close_writer)
+    jobs.connect(tmp_path / "db").close()

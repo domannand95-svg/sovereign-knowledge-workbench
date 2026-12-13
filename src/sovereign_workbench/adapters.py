@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .private_paths import connect_state
+
 import json
 import hashlib
 import os
@@ -186,7 +188,7 @@ def _consume(receipt: dict) -> None:
     ledger_path = os.environ.get("SKW_GRANT_LEDGER")
     if not ledger_path:
         raise AdapterError("SKW_GRANT_LEDGER is required for atomic one-time grant consumption")
-    with sqlite3.connect(ledger_path) as ledger:
+    with connect_state(ledger_path) as ledger:
         ledger.execute("CREATE TABLE IF NOT EXISTS consumed_grants(grant_id TEXT PRIMARY KEY, authorization_nonce TEXT UNIQUE, receipt_json TEXT NOT NULL DEFAULT '{}', consumed_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         columns = {row[1] for row in ledger.execute("PRAGMA table_info(consumed_grants)")}
         if "authorization_nonce" not in columns:
