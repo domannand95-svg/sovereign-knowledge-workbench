@@ -71,3 +71,58 @@ def test_header_deadline_applies_even_to_active_clients(monkeypatch):
                 except OSError:
                     break
             assert released.wait(0.2)
+
+
+def _plan_request(length):
+    return (f"POST /v1/staging/plans HTTP/1.0\r\n"
+            f"X-Companion-Contract: {companion.CONTRACT_VERSION}\r\n"
+            f"Authorization: Bearer unused\r\n"
+            f"Content-Length: {length}\r\n\r\n").encode()
+
+
+def test_authenticated_body_deadline_releases_slot(monkeypatch):
+    calls = []
+    monkeypatch.setattr(companion.CompanionService, "plan",
+                        lambda self, body: calls.append(body) or {})
+    with server(monkeypatch) as (address, entered, released):
+        with socket.create_connection(address, timeout=2) as client:
+            client.sendall(_plan_request(64) + b"{}")
+            assert entered.wait(1)
+            for _ in range(12):
+                if released.wait(0.1):
+                    break
+                try:
+                    client.sendall(b" ")
+                except OSError:
+                    break
+            assert released.wait(0.2)
+        assert not calls
+        with socket.create_connection(address, timeout=2) as client:
+            client.sendall(_plan_request(2) + b"{}")
+            assert client.recv(128).startswith(b"HTTP/1.0 201")
+        assert calls == [{}]
+
+
+def test_short_body_never_dispatches_valid_json_prefix(monkeypatch):
+    calls = []
+    monkeypatch.setattr(companion.CompanionService, "plan",
+                        lambda self, body: calls.append(body) or {})
+    with server(monkeypatch) as (address, entered, released):
+        with socket.create_connection(address, timeout=2) as client:
+            client.sendall(_plan_request(10) + b"{}")
+            client.shutdown(socket.SHUT_WR)
+            assert client.recv(128).startswith(b"HTTP/1.0 400")
+        assert released.wait(1)
+        assert not calls
+
+
+def test_complete_body_disarms_timer_before_service_work(monkeypatch):
+    def slow_plan(self, body):
+        Event().wait(0.8)
+        return body
+
+    monkeypatch.setattr(companion.CompanionService, "plan", slow_plan)
+    with server(monkeypatch) as (address, entered, released):
+        with socket.create_connection(address, timeout=2) as client:
+            client.sendall(_plan_request(2) + b"{}")
+            assert client.recv(128).startswith(b"HTTP/1.0 201")
