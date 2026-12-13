@@ -7,15 +7,16 @@ import hmac
 import json
 import os
 import secrets
+import socket
 import sys
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _HTTPServer
 from pathlib import Path
-from threading import BoundedSemaphore, RLock
+from threading import BoundedSemaphore, RLock, Timer
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
@@ -27,6 +28,41 @@ from .staging import (StagingError, staging_proposal, build_plan, connect as con
                       execute, rollback, status_counts)
 
 CONTRACT_VERSION = "sovereign.workbench.companion.v1"
+
+
+class ThreadingHTTPServer(_HTTPServer):
+    """Bound accepted sockets before ThreadingMixIn can allocate workers."""
+
+    connection_limit = 16
+    request_timeout = 10.0
+
+    def __init__(self, *args, **kwargs):
+        self._slots = BoundedSemaphore(self.connection_limit)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.settimeout(0.1)
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\n"
+                                b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(self.request_timeout)
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 class CompanionError(RuntimeError):
@@ -206,6 +242,23 @@ def make_handler(service: CompanionService):
     class Handler(BaseHTTPRequestHandler):
         server_version = "SovereignWorkbenchCompanion/1"
 
+        def _expire_headers(self):
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        def handle_one_request(self):
+            # Also limit elapsed header time for clients that never go idle.
+            self._deadline = Timer(getattr(self.server, "request_timeout", 10.0),
+                                   self._expire_headers)
+            self._deadline.daemon = True
+            self._deadline.start()
+            try:
+                super().handle_one_request()
+            finally:
+                self._deadline.cancel()
+
         def _cors(self) -> bool:
             origin = self.headers.get("Origin")
             if origin and origin not in service.config.allowed_origins:
@@ -299,6 +352,7 @@ def make_handler(service: CompanionService):
             if (not self._cors()
                     or not self._contract_matches() or not self._authorized() or not self._within_rate_limit()):
                 return
+            self._deadline.cancel()
             try:
                 status, payload = self._dispatch()
             except (CompanionError, AdapterError, StagingError, OSError, ValueError) as exc:
