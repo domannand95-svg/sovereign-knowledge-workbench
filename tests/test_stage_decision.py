@@ -71,6 +71,6 @@ def test_denied_rollback_keeps_staged_file(tmp_path, plan):
         staging.execute(db, plan, stage_signer.grant(plan))
         denied = stage_signer.sign(staging.staging_proposal(plan, rollback=True), False)
         with pytest.raises(staging.StagingError):
-            staging.rollback(db, plan["plan_id"], denied)
+            staging.rollback(db, plan["plan_id"], lambda _: denied)
         assert db.execute("SELECT status FROM staged_operations").fetchone() == ("staged",)
         assert Path(plan["staged_path"]).read_bytes() == b"synthetic"

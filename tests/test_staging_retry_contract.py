@@ -74,8 +74,8 @@ class RetryContracts(unittest.TestCase):
         staging.execute(self.db, child, self.receipt(child))
         self.assertEqual(self.snapshot(self.plan['plan_id']), before)
         self.assertEqual(Path(child['staged_path']).read_bytes(), self.source.read_bytes())
-        with self.assertRaises(staging.StagingError):staging.rollback(self.db, child['plan_id'], {})
-        staging.rollback(self.db, child['plan_id'], stage_signer.grant(child, rollback=True))
+        with self.assertRaises(staging.StagingError):staging.rollback(self.db, child['plan_id'], lambda _: {})
+        staging.rollback(self.db, child['plan_id'], stage_signer.sign)
         self.assertFalse(Path(child['staged_path']).exists())
         self.assertEqual(self.snapshot(self.plan['plan_id']), before)
         self.assertEqual(self.source.read_bytes(), b'synthetic source\n')
@@ -305,6 +305,15 @@ with staging.connect(Path(sys.argv[1])) as db:
             before=db.execute('SELECT * FROM staged_operations').fetchone()
         with staging.connect(legacy) as db:
             cursor=db.execute('SELECT * FROM staged_operations');after=cursor.fetchone()
-            self.assertEqual(after[:-1],before);self.assertIsNone(after[-1])
+            self.assertEqual(after[:-3],before);self.assertEqual(after[-3:], (None, None, None))
             child=staging.prepare_retry(db,self.plan['plan_id'],reason='Legacy review proposal only')
             with self.assertRaisesRegex(staging.StagingError,'uncertain or published'):staging.execute(db,child,self.receipt(child))
+
+    def test_existing_retry_snapshot_survives_ownership_column_migration(self):
+        self.fail_before_publication()
+        if 'rollback_phase' in self.snapshot(self.plan['plan_id']):
+            self.db.execute("ALTER TABLE staged_operations DROP COLUMN rollback_phase")
+            self.db.execute("ALTER TABLE staged_operations DROP COLUMN rollback_attempt_id")
+        child = self.retry()
+        with staging.connect(self.path) as migrated:
+            staging.validate_execution_preconditions(migrated, child)

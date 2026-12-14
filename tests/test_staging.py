@@ -67,9 +67,9 @@ def test_rollback_requires_separate_binding_and_preserves_source(tmp_path: Path)
     with connect(tmp_path / "journal.db") as database:
         execute(database, plan, _receipt(plan))
         with pytest.raises(StagingError, match="does not bind"):
-            rollback(database, plan["plan_id"], {"operation":"rollback_stage_copy", "target":"wrong"})
+            rollback(database, plan["plan_id"], lambda _: {"operation":"rollback_stage_copy", "target":"wrong"})
         result = rollback(database, plan["plan_id"],
-                          stage_signer.grant(plan, rollback=True))
+                          stage_signer.sign)
         assert result["status"] == "rolled_back"
         assert source.read_text(encoding="utf-8") == "original"
         assert not Path(plan["staged_path"]).exists()
