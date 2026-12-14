@@ -946,8 +946,11 @@ def _review_rows(database: sqlite3.Connection, batch_id: str) -> list[tuple[obje
 
 
 def _spreadsheet_cell(value):
-    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
-        return "'" + value
+    if isinstance(value, str):
+        stripped = value.lstrip()
+        leading = value[:len(value) - len(stripped)]
+        if "\t" in leading or "\r" in leading or stripped.startswith(("=", "+", "-", "@")):
+            return "'" + value
     return value
 
 
@@ -979,6 +982,14 @@ def export_review_csv(database: sqlite3.Connection, batch_id: str, output: Path)
                           "privacy_status": "Needs review", "canonical_status": "UNRESOLVED"})
             writer.writerow({key: _spreadsheet_cell(item) for key, item in value.items()})
     return output
+
+
+def _write_review_cell(sheet, row, column, value, style):
+    if isinstance(value, str) and value:
+        sheet.write_string(row, column, value, style)
+    else:
+        # Keep editable blanks empty and numeric values numeric.
+        sheet.write(row, column, value, style)
 
 
 def export_review_xlsx(database: sqlite3.Connection, batch_id: str, output: Path) -> Path:
@@ -1015,7 +1026,8 @@ def export_review_xlsx(database: sqlite3.Connection, batch_id: str, output: Path
                 "classification_confidence": classification_confidence,
                 "review_route": review_route, "route_reasons": route_reasons,
                 "relationship_candidates": relationship_candidates})
-            for column, name in enumerate(REVIEW_COLUMNS): sheet.write(row_number, column, value[name], wrap)
+            for column, name in enumerate(REVIEW_COLUMNS):
+                _write_review_cell(sheet, row_number, column, value[name], wrap)
         sheet.set_column(0, 1, 18); sheet.set_column(2, 2, 52); sheet.set_column(3, 4, 18)
         sheet.set_column(5, len(REVIEW_COLUMNS)-1, 20)
         last_row = len(rows)
@@ -1043,7 +1055,7 @@ def export_review_xlsx(database: sqlite3.Connection, batch_id: str, output: Path
             values = (path, summary, topic, maturity, classification_confidence, review_route,
                       route_reasons, relationship_candidates, selection_basis, "", "", "")
             for column, value in enumerate(values):
-                queue_sheet.write(row_number, column, value, wrap)
+                _write_review_cell(queue_sheet, row_number, column, value, wrap)
         queue_sheet.autofilter(0, 0, len(queue_rows), len(queue_columns) - 1)
         queue_sheet.set_column(0, 0, 46); queue_sheet.set_column(1, 1, 58)
         queue_sheet.set_column(2, 3, 24); queue_sheet.set_column(4, 4, 14)
