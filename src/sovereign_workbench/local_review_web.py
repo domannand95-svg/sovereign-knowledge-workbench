@@ -9,16 +9,16 @@ import threading
 import webbrowser
 from dataclasses import asdict
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .local_review import ReviewController, propose_research_question
 from .review_batches import connect
+from .review_http import ReviewHandler, ReviewServer
 from .search import STATUS_MESSAGES, VERIFIED, _read_verified, read_verified_text
 
 
-MAX_REQUEST_BYTES = 64 * 1024
 SET_ASIDE_CHECK_BYTES = 20 * 1024 * 1024  # the same limit the page uses to show a document
 DECISIONS = {
     "APPROVE": "APPROVE",
@@ -114,7 +114,7 @@ def make_server(state_db: Path, reviewer: str, token: str | None = None) -> tupl
     skipped: set[str] = set()
     set_aside: dict[str, dict[str, str]] = {}  # this session only; nothing is recorded
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(ReviewHandler):
         def log_message(self, format: str, *args: object) -> None:
             return
 
@@ -229,10 +229,7 @@ def make_server(state_db: Path, reviewer: str, token: str | None = None) -> tupl
             self._json(HTTPStatus.OK, read_verified_text(item.root, item.source_path, item.source_sha256))
 
         def _payload(self, required: set[str]) -> dict[str, str]:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > MAX_REQUEST_BYTES:
-                raise ValueError("The review request size is invalid")
-            payload = json.loads(self.rfile.read(length))
+            payload = json.loads(self.read_body())
             if not isinstance(payload, dict) or set(payload) != required:
                 raise ValueError("The review request fields are invalid")
             if not all(isinstance(payload[key], str) for key in required):
@@ -286,7 +283,7 @@ def make_server(state_db: Path, reviewer: str, token: str | None = None) -> tupl
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
-    return HTTPServer(("127.0.0.1", 0), Handler), access_token
+    return ReviewServer(("127.0.0.1", 0), Handler), access_token
 
 
 def parser() -> argparse.ArgumentParser:

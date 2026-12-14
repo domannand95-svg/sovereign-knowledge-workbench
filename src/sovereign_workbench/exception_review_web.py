@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from .http_limits import body_length
-
 import argparse
 import hmac
 import json
@@ -9,11 +7,12 @@ import secrets
 import threading
 import webbrowser
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import HTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
 from .review_batches import connect
+from .review_http import ReviewHandler, ReviewServer
 from .section_review import decide_document_map, exception_queue
 
 
@@ -29,7 +28,7 @@ async function decide(decision){if(!current)return;document.querySelectorAll('bu
 
 def make_server(state_db: Path, reviewer: str, token: str | None = None) -> tuple[HTTPServer, str]:
     access_token = token or secrets.token_urlsafe(32); database_path = state_db.resolve(strict=True)
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(ReviewHandler):
         def log_message(self, format: str, *args: object) -> None: return
         def authorized(self) -> bool:
             return hmac.compare_digest(self.headers.get("Authorization", ""), f"Bearer {access_token}")
@@ -47,7 +46,7 @@ def make_server(state_db: Path, reviewer: str, token: str | None = None) -> tupl
             if urlparse(self.path).path!="/api/decision": self.send_json(HTTPStatus.NOT_FOUND,{"error":"Not found"}); return
             if not self.authorized(): self.send_json(HTTPStatus.UNAUTHORIZED,{"error":"Access denied"}); return
             try:
-                length=body_length(self.headers); payload=json.loads(self.rfile.read(length))
+                payload=json.loads(self.read_body())
                 required={"source_id","source_sha256","map_sha256","decision","reason"}
                 if not isinstance(payload,dict) or set(payload)!=required or not all(isinstance(payload[x],str) for x in required): raise ValueError("Invalid decision fields")
                 with connect(database_path) as database:
@@ -56,7 +55,7 @@ def make_server(state_db: Path, reviewer: str, token: str | None = None) -> tupl
                     decide_document_map(database,payload["source_id"],payload["source_sha256"],payload["map_sha256"],payload["decision"],reviewer,payload["reason"])
                 self.send_json(HTTPStatus.OK,{"recorded":True})
             except (ValueError,OSError,json.JSONDecodeError) as exc: self.send_json(HTTPStatus.BAD_REQUEST,{"error":str(exc)})
-    return HTTPServer(("127.0.0.1",0),Handler),access_token
+    return ReviewServer(("127.0.0.1",0),Handler),access_token
 
 
 def main(argv: list[str] | None = None) -> int:
