@@ -198,23 +198,19 @@ class CompanionService:
 
     def rollback(self, plan_id: str, body: dict) -> dict:
         _exact_keys(body, set())
-        with self.lock:
-            held = self.plans.get(plan_id)
-            if held and held["state"] == "rolling_back":
-                raise CompanionError(HTTPStatus.CONFLICT, "Rollback is already in progress")
-            if held:
-                held["state"] = "rolling_back"
+        # SQLite owns the claim even after restart. Never let a losing caller
+        # overwrite the winner's cached state or durable result.
         try:
             with connect_staging(self.config.staging_db) as database:
-                row = database.execute("SELECT rollback_json,plan_json FROM staged_operations WHERE plan_id=?",
+                row = database.execute("SELECT rollback_json FROM staged_operations WHERE plan_id=?",
                                        (plan_id,)).fetchone()
                 if not row or not row[0]:
                     raise CompanionError(HTTPStatus.NOT_FOUND, "Unknown staged rollback manifest")
-                proposal = staging_proposal(json.loads(row[1]), rollback=True)
-                receipt = self.authorizer(proposal)
-                result = rollback(database, plan_id, receipt)
+                result = rollback(database, plan_id, self.authorizer)
+                receipt = json.loads(database.execute(
+                    "SELECT rollback_receipt_json FROM staged_operations WHERE plan_id=?",
+                    (plan_id,)).fetchone()[0])
         except Exception:
-            self._set_plan_state(plan_id, "failed")
             self._audit("rollback_failed", plan_id=plan_id)
             raise
         self._set_plan_state(plan_id, "rolled_back")

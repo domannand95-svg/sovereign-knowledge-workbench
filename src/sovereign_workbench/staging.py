@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from .private_paths import check_directory, check_copy, connect_state
 
-from .adapters import AdapterError, consume_staging_grant
+from .adapters import AdapterError, consume_staging_grant, verify_staging_grant
 from .guarded_io import hash_regular, read_regular, publish, remove_verified
 
 import hashlib
@@ -10,6 +10,7 @@ import json
 import os
 import sqlite3
 import secrets
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -95,6 +96,16 @@ def connect(path: Path) -> sqlite3.Connection:
         # NULL means legacy/unknown, never proof that publication was not attempted.
         database.execute("ALTER TABLE staged_operations ADD COLUMN publication_state TEXT "
                          "CHECK(publication_state IN ('not_attempted','publication_pending','published'))")
+    if "rollback_attempt_id" not in columns or "rollback_phase" not in columns:
+        # Serialize first opens of a legacy database and recheck under the lock.
+        with database:
+            database.execute("BEGIN IMMEDIATE")
+            current = {row[1] for row in database.execute("PRAGMA table_info(staged_operations)")}
+            if "rollback_attempt_id" not in current:
+                database.execute("ALTER TABLE staged_operations ADD COLUMN rollback_attempt_id TEXT")
+            if "rollback_phase" not in current:
+                database.execute("ALTER TABLE staged_operations ADD COLUMN rollback_phase TEXT "
+                                 "CHECK(rollback_phase IN ('awaiting_approval','authorization_pending','removal_pending'))")
     database.executescript("""
     CREATE TABLE IF NOT EXISTS staging_retry_links (
       retry_plan_id TEXT PRIMARY KEY,
@@ -190,6 +201,12 @@ def validate_execution_preconditions(database: sqlite3.Connection, plan: dict) -
     if hashlib.sha256(link[1].encode()).hexdigest() != link[2]:
         raise StagingError("Retry parent provenance hash mismatch")
     parent = _attempt_snapshot(database, link[0])
+    # Prior retry links predate these two nullable fields. Only absent/null
+    # ownership evidence can be equivalent to a pre-migration snapshot.
+    recorded = json.loads(link[1])
+    for field in ("rollback_attempt_id", "rollback_phase"):
+        if field not in recorded and parent.get(field) is None:
+            parent.pop(field, None)
     if _canonical(parent).decode() != link[1]:
         raise StagingError("Parent attempt changed since retry proposal; review required")
     if parent["status"] != "failed" or parent["publication_state"] != "not_attempted" or parent["rollback_json"] is not None:
@@ -301,8 +318,11 @@ def recover(database: sqlite3.Connection) -> int:
     Callers must preserve verified receipt/ledger provenance. This function does
     not consume a grant or authorize publication, deletion, or retry.
     """
-    rows = database.execute("SELECT plan_id,plan_json,status,receipt_json,rollback_json,rollback_receipt_json FROM staged_operations WHERE status IN ('staging','rollback_running')").fetchall()
-    for plan_id, plan_json, interrupted_status, receipt_json, rollback_json, rollback_receipt_json in rows:
+    # Active and interrupted rollback claims (including legacy rows) cannot
+    # be distinguished here. Never take over, release or infer deletion.
+    rows = database.execute("SELECT plan_id,plan_json,status,receipt_json,rollback_json "
+                            "FROM staged_operations WHERE status='staging'").fetchall()
+    for plan_id, plan_json, interrupted_status, receipt_json, rollback_json in rows:
         status, error = "failed", "interrupted operation requires explicit review and reauthorization"
         try:
             plan = json.loads(plan_json)
@@ -328,13 +348,6 @@ def recover(database: sqlite3.Connection) -> int:
             if interrupted_status == "staging" and target.is_file() and not target.is_symlink():
                 if _hash_file(target, wanted[1]) == wanted:
                     status, error = "staged", None
-            elif interrupted_status == "rollback_running" and not target.exists() and not target.is_symlink():
-                rollback_receipt = json.loads(rollback_receipt_json) if rollback_receipt_json else {}
-                if (not isinstance(rollback_receipt, dict) or rollback_receipt.get("operation") != "rollback_stage_copy"
-                        or rollback_receipt.get("target") != str(target)):
-                    raise StagingError("Missing separately bound rollback authorization evidence")
-                # Observing a completed rollback is not permission to repeat it.
-                status, error = "rolled_back", None
         except (OSError, ValueError, TypeError, KeyError, StagingError) as exc:
             error = f"interrupted operation requires explicit review and reauthorization: {exc}"
         database.execute("UPDATE staged_operations SET status=?,error=? WHERE plan_id=? AND status=?",
@@ -344,39 +357,105 @@ def recover(database: sqlite3.Connection) -> int:
 
 
 
-def rollback(database: sqlite3.Connection, plan_id: str, receipt: dict) -> dict:
-    row = database.execute("SELECT plan_json,status,rollback_json FROM staged_operations WHERE plan_id=?",
-                           (plan_id,)).fetchone()
-    if not row or row[1] != "staged" or not row[2]:
-        raise StagingError("Only a verified staged operation can be rolled back")
-    plan, manifest = json.loads(row[0]), json.loads(row[2])
-    if plan["plan_id"] != plan_id or manifest["staged_path"] != plan["staged_path"]:
-        raise StagingError("Rollback manifest mismatch")
-    proposal = staging_proposal(plan, rollback=True)
-    check_copy(Path(plan["staged_path"]))
-    _require_approval(receipt, proposal)
-    database.execute("UPDATE staged_operations SET status='rollback_running',rollback_receipt_json=? WHERE plan_id=?",
-                     (json.dumps(receipt, sort_keys=True), plan_id)); database.commit()
-    target, source = Path(manifest["staged_path"]), Path(manifest["source_path"])
+def _rollback_write(database, sql, parameters):
+    """A lost commit acknowledgement never authorizes the next step."""
     try:
-        verify_plan(plan)
-        if str(target) != plan["staged_path"] or str(source) != plan["source_path"]:
-            raise StagingError("Rollback manifest mismatch")
-        data, identity = read_regular(target, int(plan["source_size"]))
-        staged_hash, staged_size = hashlib.sha256(data).hexdigest(), len(data)
-        source_hash, source_size = _hash_file(source, int(plan["source_size"]))
-        if staged_hash != manifest["staged_sha256"] or source_hash != manifest["source_sha256"] \
-                or staged_size != source_size:
-            raise StagingError("Rollback identity verification failed")
-        remove_verified(target, identity)
-        result = dict(manifest); result["status"] = "rolled_back"
-        database.execute("UPDATE staged_operations SET status='rolled_back',rollback_json=? WHERE plan_id=?",
-                         (json.dumps(result, sort_keys=True), plan_id)); database.commit()
-        return result
-    except (OSError, StagingError) as exc:
-        database.execute("UPDATE staged_operations SET status='failed',error=? WHERE plan_id=?",
-                         (str(exc)[:1000], plan_id)); database.commit()
+        if database.execute(sql, parameters).rowcount != 1:
+            raise StagingError("Rollback claim unavailable or changed; operation stopped")
+        database.commit()
+    except BaseException:
+        database.rollback()
+        raise
+
+
+def _rollback_copy(plan, manifest):
+    verify_plan(plan)
+    target = Path(plan["staged_path"])
+    expected = {"contract_version": "sovereign.workbench.rollback-manifest.v1",
+                "operation": "rollback_stage_copy", "plan_id": plan["plan_id"],
+                "staged_path": str(target), "staged_sha256": plan["source_sha256"],
+                "source_path": plan["source_path"], "source_sha256": plan["source_sha256"],
+                "authority": "none"}
+    if manifest != expected:
+        raise StagingError("Rollback manifest mismatch")
+    check_copy(target)
+    size = int(plan["source_size"])
+    data, identity = read_regular(target, size)
+    wanted = (plan["source_sha256"], size)
+    if ((hashlib.sha256(data).hexdigest(), len(data)) != wanted
+            or _hash_file(Path(plan["source_path"]), size) != wanted):
+        raise StagingError("Rollback identity verification failed")
+    return identity
+
+
+def rollback(database: sqlite3.Connection, plan_id: str, authorize: Callable[[dict], dict]) -> dict:
+    """Claim before requesting a fresh grant. Never resume an interrupted attempt."""
+    if database.in_transaction or not callable(authorize):
+        raise StagingError("Rollback requires a committed connection and an authorizer")
+    try:
+        return _rollback_owned(database, plan_id, authorize)
+    except sqlite3.Error as exc:
+        raise StagingError("Rollback database error; inspect durable state before proceeding") from exc
+
+
+def _rollback_owned(database, plan_id, authorize):
+    attempt = secrets.token_hex(32)
+    _rollback_write(database,
+        "UPDATE staged_operations SET status='rollback_running',rollback_attempt_id=?,"
+        "rollback_phase='awaiting_approval' WHERE plan_id=? AND status='staged' "
+        "AND rollback_json IS NOT NULL AND rollback_receipt_json IS NULL "
+        "AND rollback_attempt_id IS NULL AND rollback_phase IS NULL", (attempt, plan_id))
+    plan_json, manifest_json = database.execute(
+        "SELECT plan_json,rollback_json FROM staged_operations WHERE plan_id=?", (plan_id,)
+    ).fetchone()
+    owner = (plan_id, attempt, plan_json, manifest_json)
+    guard = (" WHERE plan_id=? AND status='rollback_running' AND rollback_attempt_id=? "
+             "AND plan_json=? AND rollback_json=? AND rollback_phase=? AND rollback_receipt_json IS ?")
+
+    def transition(update, params, phase, receipt=None):
+        _rollback_write(database, "UPDATE staged_operations SET " + update + guard,
+                        (*params, *owner, phase, receipt))
+
+    # No transaction spans the callback. Even a denial may only release a
+    # still-valid staged copy. Invalid evidence stays unavailable for rollback.
+    try:
+        plan, manifest = json.loads(plan_json), json.loads(manifest_json)
+        proposal = staging_proposal(plan, rollback=True)
+        if plan["plan_id"] != plan_id:
+            raise StagingError("Rollback plan identity mismatch")
+        check_copy(Path(plan["staged_path"]))
+        refusal = None
+        try:
+            receipt_json = json.dumps(authorize(dict(proposal)), sort_keys=True)
+            receipt = json.loads(receipt_json)
+            verify_staging_grant(receipt, proposal)
+        except (AdapterError, OSError, ValueError, TypeError) as exc:
+            refusal = exc
+        identity = _rollback_copy(plan, manifest)
+    except (StagingError, OSError, TypeError, KeyError, ValueError) as exc:
+        transition("status='failed',error=?,rollback_phase=NULL", (str(exc)[:1000],), "awaiting_approval")
         raise StagingError(str(exc)) from exc
+
+    if refusal is not None:
+        transition("status='staged',rollback_attempt_id=NULL,rollback_phase=NULL",
+                   (), "awaiting_approval")
+        raise StagingError(f"Authorization receipt does not bind the requested effect: {refusal}") from refusal
+
+    # Separate commits, in this order. Any error from this point leaves the
+    # durable phase alone. Neither a missing target nor an expired grant is
+    # evidence that recovery may repeat the operation.
+    transition("rollback_phase='authorization_pending',rollback_receipt_json=?",
+               (receipt_json,), "awaiting_approval")
+    _require_approval(receipt, proposal)
+    transition("rollback_phase='removal_pending'", (), "authorization_pending", receipt_json)
+    try:
+        remove_verified(Path(plan["staged_path"]), identity)
+    except OSError as exc:
+        raise StagingError("Rollback removal outcome uncertain; explicit review required") from exc
+    result = dict(manifest, status="rolled_back")
+    transition("status='rolled_back',rollback_json=?,rollback_phase=NULL,error=NULL",
+               (json.dumps(result, sort_keys=True),), "removal_pending", receipt_json)
+    return result
 
 
 def status_counts(database: sqlite3.Connection) -> dict[str, int]:

@@ -377,10 +377,8 @@ def main(argv: list[str] | None = None) -> int:
             if not args.state_db.exists():
                 raise StagingError("Unknown staged rollback manifest")
             with connect_staging(args.state_db) as database:
-                row = database.execute("SELECT rollback_json,plan_json FROM staged_operations WHERE plan_id=?", (args.plan_id,)).fetchone()
-                if not row or not row[0]: raise StagingError("Unknown staged rollback manifest")
-                receipt = request_sovereign_authorization(staging_proposal(json.loads(row[1]), rollback=True))
-                print(json.dumps(rollback_stage(database, args.plan_id, receipt), sort_keys=True))
+                result = rollback_stage(database, args.plan_id, request_sovereign_authorization)
+                print(json.dumps(result, sort_keys=True))
             return 0
         if args.command == "stage-recover":
             with connect_staging(args.state_db) as database:

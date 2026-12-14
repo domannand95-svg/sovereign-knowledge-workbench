@@ -128,12 +128,16 @@ def request_sovereign_authorization(proposal: dict) -> dict:
 STAGING_OPERATIONS = {"stage_copy", "rollback_stage_copy"}
 
 
-def consume_staging_grant(receipt: dict, proposal: dict) -> None:
+def verify_staging_grant(receipt: dict, proposal: dict) -> None:
     if not isinstance(receipt, dict) or proposal.get("operation") not in STAGING_OPERATIONS:
         raise AdapterError("Invalid staging decision")
     bounded = dict(proposal, requester_identity=os.environ.get("SKW_REQUESTER_ID"),
                    authorization_nonce=receipt.get("authorization_nonce"))
     _verify_grant(receipt, bounded)
+
+
+def consume_staging_grant(receipt: dict, proposal: dict) -> None:
+    verify_staging_grant(receipt, proposal)
     _consume(receipt)
 
 
