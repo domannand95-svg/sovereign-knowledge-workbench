@@ -821,7 +821,8 @@ class Fault:
         self.kind, self.after, self.fired, self.statements = kind, after, False, []
 
     def limit(self, database):
-        if self.after == "unreadable":  # SQLite itself refuses to read the table
+        """SQLite itself refuses to read the table, on every connection or on all but fresh ones."""
+        if self.after == "unreadable" or (self.after == "fresh only" and isinstance(database, Answering)):
             database.set_authorizer(deny_returns)
 
     def inserts(self):
@@ -894,6 +895,76 @@ def test_a_different_return_with_the_same_id_confirms_nothing(family, tmp_path, 
     with commit_fault(monkeypatch, "lost"):
         result = run(capsys, db, path)
     assert returns(db) == before and before[-1][0] == expected_row(value)[0]
+    message = failed(result)
+    assert NOT_CONFIRMED in message and NOT_IMPORTED not in message
+
+
+# Importing a return that is already stored (owner's decision, 17 December 2026). The old row keeps its
+# first import time, so only that field may differ. A fresh connection must find the rest exactly.
+
+EARLIER = "2026-01-01T00:00:00.000001Z"
+
+
+@contextmanager
+def repeat_fault(monkeypatch, db, after="readable"):
+    """Loses the commit's answer, then checks that the stored rows were not touched."""
+    before = returns(db)
+    with commit_fault(monkeypatch, "lost", after) as fault:
+        yield
+    assert returns(db) == before, "a stored row was changed or added"
+    writes = [sql for sql in fault.statements if TABLE in sql
+              and re.match(r"\s*(INSERT|REPLACE|UPDATE|DELETE)\b", sql, re.I)]
+    assert len(writes) <= 1 and not re.match(r"\s*(INSERT\s+OR\s+)?REPLACE|\s*(UPDATE|DELETE)", "".join(writes), re.I)
+
+
+@pytest.mark.parametrize("after", ["readable", "fresh only"])
+def test_a_confirmed_repeat_after_a_commit_error_is_a_normal_success(family, tmp_path, capsys, monkeypatch, clock,
+                                                                     after):
+    """"fresh only" stops the importing connection reading the row, so only a new one can confirm it."""
+    db, ticket = family
+    value = typical(ticket)
+    old = expected_row(value, EARLIER)
+    assert old[:-1] == expected_row(value)[:-1] and old[-1] != STAMP
+    put_row(db, old)
+    path = written(tmp_path, value)
+    with repeat_fault(monkeypatch, db, after):
+        result = run(capsys, db, path)
+    assert returns(db)[-1] == old  # the first import time is kept
+    assert result.escaped is None, f"traceback: {result.escaped}"
+    assert (result.code, result.error) == (0, ""), result
+    # exactly the usual answer: nothing says that a row was added
+    assert json.loads(result.out) == {"return_id": old[0], "authority": "none"}
+
+
+@pytest.mark.parametrize("after", ["unopenable", "unreadable"])
+def test_a_repeat_that_cannot_be_checked_is_not_confirmed(family, tmp_path, capsys, monkeypatch, clock, after):
+    """The exact return was there before, but a fresh connection cannot show it."""
+    db, ticket = family
+    value = typical(ticket)
+    put_row(db, expected_row(value, EARLIER))
+    path = written(tmp_path, value)
+    with repeat_fault(monkeypatch, db, after):
+        result = run(capsys, db, path)
+    message = failed(result)
+    assert NOT_CONFIRMED in message and NOT_IMPORTED not in message
+
+
+@pytest.mark.parametrize("changed", ["ticket ID", *DIFFERENT])
+def test_a_repeat_may_differ_only_in_its_import_time(family, tmp_path, capsys, monkeypatch, clock, changed):
+    """Authority is the one other field, and the table allows only one value for it."""
+    db, ticket = family
+    value = typical(ticket)
+    other = list(expected_row(value, EARLIER))
+    column, text = {"ticket ID": (1, "FRT-" + "0" * 24), **DIFFERENT}[changed]
+    assert other[column] != text
+    other[column] = text
+    with closing(sqlite3.connect(db)) as database:  # foreign keys off: the other ticket does not exist
+        database.execute("PRAGMA foreign_keys=OFF")
+        database.execute(f"INSERT INTO {TABLE} VALUES({','.join('?' * len(other))})", other)
+        database.commit()
+    path = written(tmp_path, value)
+    with repeat_fault(monkeypatch, db):
+        result = run(capsys, db, path)
     message = failed(result)
     assert NOT_CONFIRMED in message and NOT_IMPORTED not in message
 
