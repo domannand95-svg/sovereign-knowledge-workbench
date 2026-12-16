@@ -1,16 +1,27 @@
 from __future__ import annotations
 
+from .bounded_import import MIB, read_import, scan_json
 from .guarded_io import read_regular
 
 import hashlib
 import json
 import re
 import sqlite3
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
 
 from .extract import extract_text_from_bytes
 
+
+# Provisional limits for one imported evidence return.
+EVIDENCE_FILE_BYTES = MIB
+EVIDENCE_DEPTH = 16
+EVIDENCE_VALUES = 20_000
+EVIDENCE_STRING_BYTES = 256 * 1024
+EVIDENCE_ITEMS = 1_000
+EVIDENCE_STORED_BYTES = 2 * MIB
+EVIDENCE_LISTS = ("findings", "citations", "uncertainties")
 
 WORDS = re.compile(r"[a-z0-9]+")
 SENTENCES = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -272,13 +283,42 @@ def generate_research_tickets(database: sqlite3.Connection, family_id: str) -> l
     database.commit(); return tickets
 
 
+def _check_evidence_items(value: dict[str, object]) -> None:
+    for name in EVIDENCE_LISTS:
+        if isinstance(value.get(name), list) and len(value[name]) > EVIDENCE_ITEMS:
+            raise ValueError(f"Family evidence {name} has over {EVIDENCE_ITEMS} items")
+
+
+def read_evidence_return(path: Path) -> object:
+    """Read and parse a return within its limits, before any database is opened."""
+    data = read_import(path, EVIDENCE_FILE_BYTES, "Family evidence")
+    scan_json(data, max_depth=EVIDENCE_DEPTH, max_values=EVIDENCE_VALUES, max_string=EVIDENCE_STRING_BYTES)
+    # Decoded here because json.loads would also accept UTF-16 if it were given bytes.
+    value = json.loads(data.decode("utf-8"))
+    if isinstance(value, dict):
+        _check_evidence_items(value)
+    return value
+
+
 def import_evidence_return(database: sqlite3.Connection, value: dict[str, object]) -> str:
+    """Import one return in a transaction of its own, or import nothing.
+
+    If the commit itself fails, the SQLite error is raised with ``failed_commit`` set to the row
+    and whether the transaction was still open, which shows that nothing was committed. If it was
+    not, the row may have been stored.
+    """
+    if database.in_transaction:
+        raise RuntimeError("Family evidence import refused: the connection is already in a transaction")
     required = {"contract_version", "ticket_id", "ticket_sha256", "findings", "citations",
                 "uncertainties", "authority", "return_sha256"}
-    if set(value) != required or value["authority"] != "NONE":
+    if isinstance(value, dict):
+        _check_evidence_items(value)
+    if not isinstance(value, dict) or set(value) != required or value["authority"] != "NONE":
         raise ValueError("Invalid non-authoritative family evidence return")
-    ticket = database.execute("SELECT ticket_sha256 FROM archive_family_research_tickets WHERE ticket_id=?",
-                              (value["ticket_id"],)).fetchone()
+    ticket = None
+    if isinstance(value["ticket_id"], str):
+        ticket = database.execute("SELECT ticket_sha256 FROM archive_family_research_tickets WHERE ticket_id=?",
+                                  (value["ticket_id"],)).fetchone()
     if not ticket or ticket[0] != value["ticket_sha256"]:
         raise ValueError("Family research ticket hash mismatch")
     body = {key: value[key] for key in value if key != "return_sha256"}
@@ -286,12 +326,37 @@ def import_evidence_return(database: sqlite3.Connection, value: dict[str, object
     if digest != value["return_sha256"]:
         raise ValueError("Family evidence return hash mismatch")
     return_id = f"FER-{digest[:24]}"
-    database.execute("INSERT OR IGNORE INTO archive_family_evidence_returns VALUES(?,?,?,?,?,?,?,?,?)",
-                     (return_id, value["ticket_id"], value["ticket_sha256"],
-                      json.dumps(value["findings"], sort_keys=True),
-                      json.dumps(value["citations"], sort_keys=True),
-                      json.dumps(value["uncertainties"], sort_keys=True), digest, "NONE", _now()))
-    database.commit(); return return_id
+    row = (return_id, value["ticket_id"], value["ticket_sha256"],
+           *(json.dumps(value[name], sort_keys=True) for name in EVIDENCE_LISTS), digest, "NONE", _now())
+    # Every value is text. A return that is already stored counts too.
+    if sum(len(item.encode("utf-8")) for item in row) > EVIDENCE_STORED_BYTES:
+        raise ValueError(f"Family evidence would store over {EVIDENCE_STORED_BYTES // MIB} MiB "
+                         f"({EVIDENCE_STORED_BYTES} bytes)")
+    try:
+        database.execute("BEGIN IMMEDIATE")
+        database.execute("INSERT OR IGNORE INTO archive_family_evidence_returns VALUES(?,?,?,?,?,?,?,?,?)", row)
+        try:
+            database.commit()
+            # On a connection opened with autocommit=True, commit() and rollback() do nothing.
+            if database.in_transaction:
+                database.execute("COMMIT")
+        except sqlite3.Error as error:
+            error.failed_commit = (row, database.in_transaction)
+            raise
+    except BaseException:  # an interruption must not leave the import open
+        # A failed rollback must not replace the error that says what happened to the commit.
+        with suppress(sqlite3.Error):
+            database.rollback()
+            if database.in_transaction:
+                database.execute("ROLLBACK")
+        raise
+    return return_id
+
+
+def evidence_return_is_stored(database: sqlite3.Connection, row: tuple[str, ...]) -> bool:
+    """Whether this exact return is stored. Only its import time, the last column, may differ."""
+    found = database.execute("SELECT * FROM archive_family_evidence_returns WHERE return_id=?", row[:1]).fetchone()
+    return found is not None and found[:-1] == row[:-1]
 
 
 def propose_synthesis(database: sqlite3.Connection, family_id: str) -> dict[str, object]:

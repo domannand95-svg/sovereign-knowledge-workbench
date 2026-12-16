@@ -4,7 +4,7 @@ import argparse
 import json
 import sqlite3
 import sys
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .adapters import AdapterError, request_sovereign_authorization, validate_with_bki
@@ -38,9 +38,9 @@ from .epistemic import assess
 from .taxonomy import load_taxonomy
 from .local_model import ModelError, checked_config_from_environment, classify_with_local_model
 from .relationships import detect_relationships
-from .family_review import (build_family_proposals, decide_boundary, family_report,
-                            generate_research_tickets, import_evidence_return,
-                            propose_synthesis)
+from .family_review import (build_family_proposals, decide_boundary, evidence_return_is_stored,
+                            family_report, generate_research_tickets, import_evidence_return,
+                            propose_synthesis, read_evidence_return)
 from .family_audit import export_family_audit
 from .section_dataset import (export_section_dataset_audit, export_section_dataset_summary,
                               materialize_approved_section_split)
@@ -312,6 +312,30 @@ def _names_command(command: str):
         yield
     except (OSError, ValueError) as error:
         raise ValueError(f"{command}: {error}") from error
+
+
+def _import_family_evidence(state_db: Path, value: object) -> str:
+    """Import one return, and after a failed commit say no more than is known. Never tries again."""
+    database = None
+    try:
+        database = connect_review_batches(state_db)
+        return import_evidence_return(database, value)
+    except ValueError as error:
+        raise ValueError(f"{error}; nothing was imported") from error
+    except sqlite3.Error as error:
+        row, still_open = getattr(error, "failed_commit", (None, True))
+        if row:
+            try:
+                with closing(connect_readonly(state_db)) as check:
+                    if evidence_return_is_stored(check, row):
+                        return row[0]
+            except (OSError, ValueError, sqlite3.Error):
+                pass  # it could not be read, so it is not confirmed
+        outcome = "nothing was imported" if still_open else "import outcome could not be confirmed."
+        raise ValueError(f"database error: {error}; {outcome}") from error
+    finally:
+        if database is not None:
+            database.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -597,10 +621,10 @@ def main(argv: list[str] | None = None) -> int:
                                   "authority": "none"}, ensure_ascii=False, sort_keys=True))
             return 0
         if args.command == "archive-family-evidence-import":
-            value = json.loads(args.input.read_text(encoding="utf-8"))
-            with connect_review_batches(args.state_db) as database:
-                print(json.dumps({"return_id": import_evidence_return(database, value),
-                                  "authority": "none"}, sort_keys=True))
+            with _names_command(args.command):
+                value = read_evidence_return(args.input)  # before the database is opened or created
+                return_id = _import_family_evidence(args.state_db, value)
+            print(json.dumps({"return_id": return_id, "authority": "none"}, sort_keys=True))
             return 0
         if args.command == "archive-family-synthesis":
             with connect_review_batches(args.state_db) as database:
