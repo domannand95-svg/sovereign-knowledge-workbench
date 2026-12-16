@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import stat
 from pathlib import Path
 
@@ -71,3 +72,38 @@ class RecordLines:
         if self.used > self._limit:
             raise RecordTooLarge(f"record is over {self._limit // MIB} MiB ({self._limit} bytes)")
         return line
+
+
+# A whole string, with the colon if it is an object key; a quote that never closes; a bracket;
+# or anything else between separators. Nothing here backtracks.
+_JSON_TOKEN = re.compile(
+    rb'"([^"\\]*+(?:\\.[^"\\]*+)*+)"(\s*+:)?+|(")|[\[\]{}]|[^\s\[\]{}:,"]++', re.DOTALL)
+
+
+def scan_json(data: bytes, *, max_depth: int, max_values: int, max_string: int) -> None:
+    """Refuse JSON over a limit before a parser builds anything from it.
+
+    Counts every value except object keys, and never fewer than the parser would build. Strings
+    are measured as written, between the quotes, and keys too. This does not decide whether
+    the JSON is valid, except that a string that never closes is refused here.
+    """
+    depth = values = 0
+    for token in _JSON_TOKEN.finditer(data):
+        start = data[token.start()]
+        if start == 0x22:  # a quote
+            if token[3]:
+                raise ValueError("JSON has a string that never closes")
+            if token.end(1) - token.start(1) > max_string:
+                raise ValueError(f"JSON has a string over {max_string} bytes")
+            if token[2]:
+                continue
+        elif start in b"]}":
+            depth -= 1
+            continue
+        elif start in b"[{":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON is nested over {max_depth} levels")
+        values += 1
+        if values > max_values:
+            raise ValueError(f"JSON has over {max_values} values")
