@@ -520,6 +520,18 @@ def test_materialised_bytes_are_the_same_as_today(tmp_path, out, capsys):
     assert tree(destination) == expected_files(audit)
 
 
+def test_materialise_keeps_a_numeric_source_id(tmp_path, out, capsys):
+    """Accepted today, so it stays accepted. Stricter field types would be a separate decision."""
+    audit = seal(make_audit([candidate(i, **({"source_id": 1234} if i in (0, 300) else {})) for i in range(400)]))
+    destination = out / "approved"
+    assert_accepted(run("materialise", write_audit(tmp_path, audit), destination, capsys, sha_of(audit)))
+    for name in ("training.jsonl", "held-out.jsonl"):  # C-0 and C-300 are the first line of each
+        first, second = [json.loads(line) for line in (destination / name).read_bytes().splitlines()[:2]]
+        assert first["source_id"] == 1234 and type(first["source_id"]) is int
+        assert type(second["source_id"]) is str
+    assert tree(destination) == expected_files(audit)
+
+
 def test_summary_bytes_are_the_same_as_today(tmp_path, out, capsys):
     audit = seal(make_audit())
     assert_accepted(run("summary", write_audit(tmp_path, audit), out / "summary.html", capsys))
