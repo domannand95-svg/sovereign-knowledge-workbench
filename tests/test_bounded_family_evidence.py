@@ -957,6 +957,23 @@ def test_a_confirmed_repeat_whose_commit_did_not_run_is_a_normal_success(family,
     assert json.loads(result.out) == {"return_id": old[0], "authority": "none"}
 
 
+def test_a_different_repeat_whose_commit_did_not_run_is_not_a_success(family, tmp_path, capsys, monkeypatch, clock):
+    """The stored row has the same ID but other findings, so it confirms nothing. The wording is not pinned."""
+    db, ticket = family
+    value = typical(ticket)
+    old = list(expected_row(value, EARLIER))
+    column, text = DIFFERENT["findings"]
+    assert old[column] != text and old[-1] != STAMP
+    old[column] = text
+    put_row(db, old)
+    path = written(tmp_path, value)
+    with repeat_fault(monkeypatch, db, "fresh only", "refused"):
+        result = run(capsys, db, path)
+    assert returns(db)[-1] == tuple(old)  # its contents and first import time are kept
+    assert result.escaped is None and "Traceback" not in result.error, f"traceback: {result.escaped}"
+    assert (result.code, result.out) == (3, ""), result
+
+
 @pytest.mark.parametrize("after", ["unopenable", "unreadable"])
 def test_a_repeat_that_cannot_be_checked_is_not_confirmed(family, tmp_path, capsys, monkeypatch, clock, after):
     """The exact return was there before, but a fresh connection cannot show it."""
