@@ -211,6 +211,32 @@ def test_multiline_record_one_byte_over_is_refused(archive, tmp_path):
     refused(db, path, r"record|row", RECORD_LIMIT, 1)
 
 
+def test_final_record_at_the_limit_without_a_newline_is_accepted(archive, tmp_path):
+    """Exactly 1 MiB on disk: a missing final newline must not be counted as a byte."""
+    db, sources = archive
+    stored = ("privacy_status", "canonical_status", "review_note", "supersedes", "replaced_by",
+              "research_question")
+    row = make_row(sources[1], **{name: f"{name}\n" + "ab\r\n" * 28_000 + "end"
+                                  for name in (*stored, "model_summary", "proposal_reason", "route_reasons")})
+    record = encode([row], header=False).removesuffix(b"\r\n")
+    row["relationship_candidates"] = "p" * (RECORD_LIMIT - len(record))
+    record = encode([row], header=False).removesuffix(b"\r\n")
+    assert len(record) == RECORD_LIMIT and not record.endswith((b"\r", b"\n"))
+    assert max(map(len, row.values())) < FIELD_LIMIT and stored_size(row) < STORED_LIMIT
+    path = tmp_path / "r.csv"
+    path.write_bytes(encode([make_row(sources[0])]) + record)
+    assert path.read_bytes()[-RECORD_LIMIT - 2:] == b"\r\n" + record
+    assert direct(db, path) == 2
+    with closing(sqlite3.connect(db)) as database:
+        found = database.execute(f"SELECT decision_id,{','.join(STORED_COLUMNS)} FROM archive_review_decisions "
+                                 "WHERE source_id=? ORDER BY rowid DESC LIMIT 1", (sources[1][1],)).fetchone()
+    assert found[1:] == tuple(row[name] for name in STORED_COLUMNS)
+    # The decision id hashes all 27 fields, so it also covers those not stored themselves.
+    canonical = json.dumps(row, sort_keys=True, separators=(",", ":"))
+    assert found[0] == hashlib.sha256(
+        ("SOVEREIGN_WORKBENCH_ARCHIVE_REVIEW_V1\0" + canonical).encode()).hexdigest()
+
+
 @pytest.mark.parametrize("character", ["x", TREE], ids=["ascii", "four-byte"])
 def test_field_at_the_character_limit_is_accepted(archive, tmp_path, character):
     db, sources = archive
