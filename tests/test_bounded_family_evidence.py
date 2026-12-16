@@ -799,6 +799,8 @@ class Answering(sqlite3.Connection):
             self.hidden = True
         elif fault.kind == "ended":
             super().rollback()
+        elif fault.kind == "refused":
+            fault.limit(self)
         raise sqlite3.OperationalError("forced")
 
     def execute(self, sql, *args):
@@ -906,10 +908,10 @@ EARLIER = "2026-01-01T00:00:00.000001Z"
 
 
 @contextmanager
-def repeat_fault(monkeypatch, db, after="readable"):
-    """Loses the commit's answer, then checks that the stored rows were not touched."""
+def repeat_fault(monkeypatch, db, after="readable", kind="lost"):
+    """Spoils the commit's answer, then checks that the stored rows were not touched."""
     before = returns(db)
-    with commit_fault(monkeypatch, "lost", after) as fault:
+    with commit_fault(monkeypatch, kind, after) as fault:
         yield
     assert returns(db) == before, "a stored row was changed or added"
     writes = [sql for sql in fault.statements if TABLE in sql
@@ -933,6 +935,25 @@ def test_a_confirmed_repeat_after_a_commit_error_is_a_normal_success(family, tmp
     assert result.escaped is None, f"traceback: {result.escaped}"
     assert (result.code, result.error) == (0, ""), result
     # exactly the usual answer: nothing says that a row was added
+    assert json.loads(result.out) == {"return_id": old[0], "authority": "none"}
+
+
+def test_a_confirmed_repeat_whose_commit_did_not_run_is_a_normal_success(family, tmp_path, capsys, monkeypatch, clock):
+    """This attempt certainly wrote nothing, but the exact return was already stored.
+
+    Only a fresh connection can read the row here, so only that can confirm it.
+    """
+    db, ticket = family
+    value = typical(ticket)
+    old = expected_row(value, EARLIER)
+    assert old[:-1] == expected_row(value)[:-1] and old[-1] != STAMP
+    put_row(db, old)
+    path = written(tmp_path, value)
+    with repeat_fault(monkeypatch, db, "fresh only", "refused"):
+        result = run(capsys, db, path)
+    assert returns(db)[-1] == old  # the first import time is kept
+    assert result.escaped is None, f"traceback: {result.escaped}"
+    assert (result.code, result.error) == (0, ""), result
     assert json.loads(result.out) == {"return_id": old[0], "authority": "none"}
 
 
