@@ -4,6 +4,7 @@ import argparse
 import json
 import sqlite3
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 from .adapters import AdapterError, request_sovereign_authorization, validate_with_bki
@@ -302,6 +303,15 @@ def _use_utf8_output() -> None:
                 reconfigure(encoding="utf-8", errors="backslashreplace")
             except (OSError, ValueError):
                 pass
+
+
+@contextmanager
+def _names_command(command: str):
+    """Say which command refused. The shared readers and writers do not know."""
+    try:
+        yield
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{command}: {error}") from error
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -614,14 +624,16 @@ def main(argv: list[str] | None = None) -> int:
                                   "training_authorized": False, "authority": "none"}, sort_keys=True))
             return 0
         if args.command == "archive-section-dataset-summary":
-            export_section_dataset_summary(args.audit, args.output)
+            with _names_command(args.command):
+                export_section_dataset_summary(args.audit, args.output)
             print(json.dumps({"output": str(args.output.resolve()), "authority": "none",
                               "training_authorized": False}, sort_keys=True))
             return 0
         if args.command == "archive-section-dataset-materialize":
-            manifest = materialize_approved_section_split(
-                args.audit, args.output_dir, expected_audit_sha256=args.audit_sha256,
-                reviewer=args.reviewer)
+            with _names_command(args.command):
+                manifest = materialize_approved_section_split(
+                    args.audit, args.output_dir, expected_audit_sha256=args.audit_sha256,
+                    reviewer=args.reviewer)
             print(json.dumps({"output": str(args.output_dir.resolve()),
                               "manifest_sha256": manifest["manifest_sha256"],
                               "training_authorized": False, "authority": "none"}, sort_keys=True))
