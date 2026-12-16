@@ -54,6 +54,9 @@ REJECT; each needs a short note. **Skip for now** records nothing. Files that ch
 moved since import are set aside automatically and listed at the top of the screen;
 nothing is recorded for them. Alternatively, export a batch to CSV with `archive-batch-export`,
 fill in the decision columns, and load it with `archive-review-import`.
+One CSV can hold up to 5,000 rows and 8 MiB, with at most 1 MiB in a row and 131,072
+characters in a field, and can store up to 7 MiB of decisions. It must be an ordinary file,
+not reached through a link. Anything else is refused and nothing is imported.
 
 ## 4. Find documents that need attention
 

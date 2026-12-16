@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .analysis import NOT_STORED_SUMMARY, stored_summary
+from .bounded_import import MIB, RecordLines, RecordTooLarge, read_import
 from .model import FileRecord
 
 
@@ -1223,6 +1224,15 @@ def relationship_counts(database: sqlite3.Connection) -> dict[str, int]:
     return result
 
 
+# Provisional limits for one review CSV. A single field is also limited by Python's CSV
+# parser, to 131,072 characters.
+REVIEW_CSV_FILE_BYTES = 8 * MIB
+REVIEW_CSV_RECORD_BYTES = MIB
+REVIEW_CSV_ROWS = 5_000
+REVIEW_CSV_STORED_BYTES = 7 * MIB  # the values written, not the growth of the database files
+REVIEW_CSV_PROBLEMS = 100
+SHOWN_CHARACTERS = 300
+
 CONFIDENCES = ("HIGH", "MEDIUM", "LOW", "UNKNOWN")
 _CONTROLLED_FIELDS = (("decision", DECISIONS), ("topic", TOPICS), ("maturity", MATURITIES),
                       ("authority", AUTHORITIES), ("confidence", set(CONFIDENCES)))
@@ -1235,7 +1245,7 @@ def review_row_problems(row: dict[str, str]) -> list[str]:
         if row.get(field, "") not in allowed:
             hint = (" (use NEEDS_RESEARCH, the stored name of the screen's NEEDS RESEARCH choice)"
                     if field == "decision" and row.get(field, "").strip().upper() == "RESEARCH" else "")
-            problems.append(f"{field} {row.get(field, '')!r} is not one of: "
+            problems.append(f"{field} {_shorten(row.get(field, ''))!r} is not one of: "
                             + ", ".join(sorted(allowed)) + hint)
     if not row.get("reviewer", "").strip():
         problems.append("reviewer is required")
@@ -1246,58 +1256,129 @@ def review_row_problems(row: dict[str, str]) -> list[str]:
     return problems
 
 
+def _shorten(value: str) -> str:
+    if len(value) <= SHOWN_CHARACTERS:
+        return value
+    return f"{value[:SHOWN_CHARACTERS]}... ({len(value)} characters)"
+
+
+def _check_review_columns(columns: tuple[str, ...]) -> None:
+    if columns == REVIEW_COLUMNS:
+        return
+    missing = [name for name in REVIEW_COLUMNS if name not in columns]
+    extra = [name for name in columns if name not in REVIEW_COLUMNS]
+    detail = []
+    if missing:
+        detail.append("missing: " + ", ".join(missing))
+    if extra:
+        shown = [_shorten(name) for name in extra[:len(REVIEW_COLUMNS)]]
+        if len(extra) > len(shown):
+            shown.append(f"and {len(extra) - len(shown)} more")
+        detail.append("unexpected: " + ", ".join(shown))
+    if not detail:
+        detail.append("columns are out of order")
+    raise ValueError("Review CSV columns do not match the frozen contract (" + "; ".join(detail) + ")")
+
+
+def read_review_csv(path: Path) -> list[dict[str, str | None]]:
+    """Read and parse a review CSV within its limits, without needing a database.
+
+    Rows are numbered as records, with the header as row 1. Blank lines between records are
+    skipped and not counted. A row with too few fields gets None for the missing ones and is
+    reported with the other problems by import_review_rows.
+    """
+    lines = RecordLines(read_import(path, REVIEW_CSV_FILE_BYTES, "Review CSV"), REVIEW_CSV_RECORD_BYTES)
+    reader = csv.reader(lines)
+    rows: list[dict[str, str | None]] = []
+    number = 1
+    try:
+        _check_review_columns(tuple(next(reader, ())))
+        while True:
+            number = len(rows) + 2
+            lines.used = 0
+            fields = next(reader, None)
+            if fields is None:
+                return rows
+            if not fields:
+                continue
+            if len(rows) == REVIEW_CSV_ROWS:
+                raise ValueError(f"Review CSV has more than {REVIEW_CSV_ROWS} rows; nothing was imported")
+            if len(fields) > len(REVIEW_COLUMNS):
+                raise ValueError(f"Review CSV row {number} has {len(fields)} fields; the limit is "
+                                 f"{len(REVIEW_COLUMNS)} fields. Nothing was imported")
+            fields += [None] * (len(REVIEW_COLUMNS) - len(fields))
+            rows.append(dict(zip(REVIEW_COLUMNS, fields, strict=True)))
+    except UnicodeDecodeError as error:
+        # Text is decoded in blocks, so the parser's position does not name the row.
+        raise ValueError("Review CSV is not valid UTF-8 text; nothing was imported") from error
+    except RecordTooLarge as error:
+        raise ValueError(f"Review CSV row {number}: {error}; nothing was imported") from error
+    except csv.Error as error:
+        raise ValueError(f"Review CSV row {number} could not be parsed: {error}; nothing was imported") from error
+
+
 def import_review_csv(database: sqlite3.Connection, path: Path) -> int:
-    """Import all decided rows, or none. Every problem in the file is reported together."""
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        reader = csv.DictReader(stream)
-        columns = tuple(reader.fieldnames or ())
-        if columns != REVIEW_COLUMNS:
-            missing = [name for name in REVIEW_COLUMNS if name not in columns]
-            extra = [name for name in columns if name not in REVIEW_COLUMNS]
-            detail = []
-            if missing:
-                detail.append("missing: " + ", ".join(missing))
-            if extra:
-                detail.append("unexpected: " + ", ".join(extra))
-            if not detail:
-                detail.append("columns are out of order")
-            raise ValueError("Review CSV columns do not match the frozen contract ("
-                             + "; ".join(detail) + ")")
-        rows = list(reader)
-    problems = []
+    """Import all decided rows, or none. Problems in the file are reported together."""
+    return import_review_rows(database, read_review_csv(path))
+
+
+def import_review_rows(database: sqlite3.Connection, rows: list[dict[str, str | None]]) -> int:
+    """Import rows from read_review_csv in one transaction of its own, or import nothing."""
+    if database.in_transaction:
+        raise RuntimeError("Review CSV import refused: the connection is already in a transaction")
+    problems: list[str] = []
+    total = 0
+
+    def report(problem: str) -> None:
+        nonlocal total
+        total += 1
+        if len(problems) < REVIEW_CSV_PROBLEMS:
+            problems.append(problem)
+
     seen: dict[str, int] = {}
     for line, row in enumerate(rows, start=2):
-        source_id = row.get("source_id") or ""
-        if (row.get("decision") or "").strip():
+        source_id = row["source_id"] or ""
+        source = _shorten(row["source_path"] or source_id)
+        if (row["decision"] or "").strip():
             if source_id in seen:
-                problems.append(f"row {line}: source {row.get('source_path') or source_id} already "
-                                f"has a decision on row {seen[source_id]}; one decision per source per import")
+                report(f"row {line}: source {source} already "
+                       f"has a decision on row {seen[source_id]}; one decision per source per import")
             seen.setdefault(source_id, line)
-        label = f"row {line} ({row.get('source_path') or row.get('source_id') or 'unknown source'})"
+        label = f"row {line} ({source or 'unknown source'})"
         try:
             _validate_review_source_identity(database, row)
         except ValueError:
-            problems.append(f"{label}: source identity does not match the batch "
-                            "(batch_id, source_id or source_sha256 was changed)")
-        if None in row or any(value is None for value in row.values()):
-            problems.append(f"{label}: row has the wrong number of fields")
+            report(f"{label}: source identity does not match the batch "
+                   "(batch_id, source_id or source_sha256 was changed)")
+        if None in row.values():
+            report(f"{label}: row has the wrong number of fields")
             continue
         if row["decision"].strip():
-            problems.extend(f"{label}: {problem}" for problem in review_row_problems(row))
+            for problem in review_row_problems(row):
+                report(f"{label}: {problem}")
     if problems:
-        raise ValueError(f"Review CSV has {len(problems)} problem(s); nothing was imported:\n- "
-                         + "\n- ".join(problems))
-    imported = 0
-    database.execute("BEGIN IMMEDIATE")
+        message = (f"Review CSV has {total} problem(s); nothing was imported:\n- " + "\n- ".join(problems))
+        if total > len(problems):
+            message += f"\n(only the first {len(problems)} are listed)"
+        raise ValueError(message)
+    imported = stored = 0
     try:
-        for row in rows:
+        database.execute("BEGIN IMMEDIATE")
+        for line, row in enumerate(rows, start=2):
             _validate_review_source_identity(database, row)
             if not row["decision"].strip():
                 continue
-            imported += record_review_decision(database, row, commit=False)
+            values = _review_decision_values(database, row)
+            # Every value is text. Rows that turn out to be stored already count too.
+            stored += sum(len(value.encode("utf-8")) for value in values)
+            if stored > REVIEW_CSV_STORED_BYTES:
+                raise ValueError(f"Review CSV row {line} would take the stored decisions over "
+                                 f"{REVIEW_CSV_STORED_BYTES // MIB} MiB ({REVIEW_CSV_STORED_BYTES} bytes); "
+                                 "nothing was imported")
+            imported += _insert_review_decision(database, values)
         database.commit()
         return imported
-    except Exception:
+    except BaseException:  # an interruption must not leave part of the import open
         database.rollback()
         raise
 
@@ -1315,6 +1396,14 @@ def _validate_review_source_identity(database: sqlite3.Connection,
 def record_review_decision(database: sqlite3.Connection, row: dict[str, str], *,
                            commit: bool = True) -> int:
     """Append one non-executing, hash-bound human decision to the frozen ledger."""
+    inserted = _insert_review_decision(database, _review_decision_values(database, row))
+    if commit:
+        database.commit()
+    return inserted
+
+
+def _review_decision_values(database: sqlite3.Connection, row: dict[str, str]) -> tuple[str, ...]:
+    """Check one decision and return the exact values to store, in column order."""
     if set(row) != set(REVIEW_COLUMNS):
         raise ValueError("Review decision fields do not match the frozen contract")
     _validate_review_source_identity(database, row)
@@ -1332,19 +1421,20 @@ def record_review_decision(database: sqlite3.Connection, row: dict[str, str], *,
     decision_id = hashlib.sha256(
         ("SOVEREIGN_WORKBENCH_ARCHIVE_REVIEW_V1\0" + canonical).encode()
     ).hexdigest()
-    cursor = database.execute(
+    return (decision_id, row["source_id"], row["batch_id"], row["decision"], row["topic"],
+            row["maturity"], row["authority"], row["confidence"], row["privacy_status"],
+            row["canonical_status"], row["review_note"], row["supersedes"], row["replaced_by"],
+            row["research_question"], row["reviewer"].strip(), _now())
+
+
+def _insert_review_decision(database: sqlite3.Connection, values: tuple[str, ...]) -> int:
+    return database.execute(
         "INSERT OR IGNORE INTO archive_review_decisions("
         "decision_id,source_id,batch_id,decision,topic,maturity,authority,confidence,privacy_status,"
         "canonical_status,review_note,supersedes,replaced_by,research_question,reviewer,decided_at"
         ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (decision_id, row["source_id"], row["batch_id"], row["decision"], row["topic"],
-         row["maturity"], row["authority"], row["confidence"], row["privacy_status"],
-         row["canonical_status"], row["review_note"], row["supersedes"], row["replaced_by"],
-         row["research_question"], row["reviewer"].strip(), _now()),
-    )
-    if commit:
-        database.commit()
-    return cursor.rowcount
+        values,
+    ).rowcount
 
 
 def _research_ticket(decision_id: str, source_id: str, source_sha256: str, topic: str,

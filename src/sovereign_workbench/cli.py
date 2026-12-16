@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from .review_batches import (admit as admit_review_sources, connect as connect_r
                              counts as review_batch_counts, commit_prepared_batch as commit_prepared_review_batch,
                              prepare_next as prepare_review_batch,
                              pending_source_ids, stale_pending as stale_pending_sources,
-                             export_review_csv, export_review_xlsx, import_review_csv,
+                             export_review_csv, export_review_xlsx, import_review_rows, read_review_csv,
                              relationship_counts, routing_counts,
                              open_import_exclusions, record_import_exclusions,
                              stored_text_inventory, pending_overview)
@@ -511,9 +512,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"output": str(exported.resolve()), "authority": "none"}, sort_keys=True))
             return 0
         if args.command == "archive-review-import":
-            with connect_review_batches(args.state_db) as database:
-                imported = import_review_csv(database, args.review_csv)
-                print(json.dumps({"imported": imported, "authority": "none"}, sort_keys=True))
+            rows = read_review_csv(args.review_csv)  # before the database is opened or created
+            try:
+                with connect_review_batches(args.state_db) as database:
+                    imported = import_review_rows(database, rows)
+            except sqlite3.Error as error:
+                raise ValueError(f"Review CSV import stopped on a database error: {error}; "
+                                 "nothing was imported") from error
+            print(json.dumps({"imported": imported, "authority": "none"}, sort_keys=True))
             return 0
         if args.command == "archive-batch-status":
             with connect_review_batches(args.state_db) as database:

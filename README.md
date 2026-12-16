@@ -253,8 +253,8 @@ decision is not permission to move, export or disclose a document. The database 
 opened read-only.
 
 `archive-batch-status` derives `reviewed` and `quarantined` from the latest recorded
-human decision for each source, using the same ordering as the export gates. Review CSV imports are all-or-nothing and report every
-problem together, naming the row, field and accepted values; a file may carry only one
+human decision for each source, using the same ordering as the export gates. Review CSV imports are all-or-nothing and report
+problems together (the first 100, with the total), naming the row, field and accepted values; a file may carry only one
 decision per source. The staging manifest lists a source only when its latest decision is
 APPROVE.
 
