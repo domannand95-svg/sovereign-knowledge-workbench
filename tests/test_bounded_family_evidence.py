@@ -744,11 +744,18 @@ def test_a_full_database_leaves_nothing(family):
     imports_whole_afterwards(db, value)
 
 
-def test_a_commit_with_an_unknown_outcome_is_not_called_a_rollback(family, tmp_path, capsys, monkeypatch, clock):
+# How a commit error is reported (owner's I16 decisions, 17 December 2026): normal success only when an
+# independent read finds the exact return; "nothing was imported" only when it certainly did not
+# commit; otherwise "import outcome could not be confirmed." The write is never tried again.
+
+NOT_CONFIRMED, NOT_IMPORTED = "import outcome could not be confirmed.", "nothing was imported"
+
+
+def test_a_confirmed_write_after_a_commit_error_is_a_normal_success(family, tmp_path, capsys, monkeypatch, clock):
     """The fault: SQLite commits, then the error arrives as if the answer had been lost.
 
-    Here the row is there, so saying that nothing was imported would be false. Importing the same
-    file again is safe. Nothing is established about real disk faults, power loss or a killed process.
+    Another connection can read the exact return back, so the write is confirmed. Nothing is
+    established about real disk faults, power loss or a killed process.
     """
     db, ticket = family
     value, before = typical(ticket), returns(db)
@@ -756,13 +763,178 @@ def test_a_commit_with_an_unknown_outcome_is_not_called_a_rollback(family, tmp_p
     with faulty(monkeypatch, "lost", sqlite3.OperationalError("forced")):
         result = run(capsys, db, path)
     assert returns(db) == [*before, expected_row(value)]  # the fault did what it says
-    again = run(capsys, db, path)
+    assert result.escaped is None, f"traceback: {result.escaped}"
+    assert (result.code, result.error) == (0, ""), result
+    assert json.loads(result.out) == {"return_id": expected_row(value)[0], "authority": "none"}
+    again = run(capsys, db, path)  # the user importing the file again is still safe
     assert again.code == 0 and json.loads(again.out)["return_id"] == expected_row(value)[0]
     assert returns(db) == [*before, expected_row(value)]
+
+
+class Answering(sqlite3.Connection):
+    """Spoils the answer to one commit only, so that a second try would look as if it worked.
+
+    refused   the commit does not run; the transaction is open and says so
+    lost      the commit runs, then the error is raised
+    hidden    the commit does not run, but the connection says it has no transaction. Its own reads
+              still show the new row; another connection's do not
+    ended     SQLite rolls the transaction back itself, then the error is raised
+    """
+    fault = None
+    hidden = False
+
+    @property
+    def in_transaction(self):
+        return not self.hidden and super().in_transaction
+
+    def _finish(self, commit):
+        fault = self.fault
+        if fault.fired or not super().in_transaction:
+            return commit()
+        fault.fired = True
+        if fault.kind == "lost":
+            commit()
+            fault.limit(self)
+        elif fault.kind == "hidden":
+            self.hidden = True
+        elif fault.kind == "ended":
+            super().rollback()
+        raise sqlite3.OperationalError("forced")
+
+    def execute(self, sql, *args):
+        if sql.strip().rstrip(";").upper() in ("COMMIT", "END", "COMMIT TRANSACTION"):
+            return self._finish(lambda: super(Answering, self).execute(sql, *args))
+        return super().execute(sql, *args)
+
+    def commit(self):
+        return self._finish(super().commit)
+
+
+def deny_returns(action, table, *_):
+    return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == TABLE else sqlite3.SQLITE_OK
+
+
+class Fault:
+    """One commit fault, what can be read after it, and every statement SQLite ran."""
+
+    def __init__(self, kind, after="readable"):
+        self.kind, self.after, self.fired, self.statements = kind, after, False, []
+
+    def limit(self, database):
+        if self.after == "unreadable":  # SQLite itself refuses to read the table
+            database.set_authorizer(deny_returns)
+
+    def inserts(self):
+        return sum(sql.lstrip().upper().startswith("INSERT") and TABLE in sql for sql in self.statements)
+
+
+@contextmanager
+def commit_fault(monkeypatch, kind, after="readable"):
+    """Every connection made inside is watched, whichever module opens it."""
+    fault, original = Fault(kind, after), sqlite3.connect
+
+    def opened(*args, **options):
+        if fault.fired:
+            if after == "unopenable":
+                raise sqlite3.OperationalError("unable to open database file")
+            database = original(*args, **options)
+            fault.limit(database)
+        else:
+            database = original(*args, **{**options, "factory": Answering})
+            database.fault = fault
+        database.set_trace_callback(fault.statements.append)
+        return database
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", opened)
+        yield fault
+    assert fault.fired, "the fault was never reached"
+
+
+def failed(result):
+    """An error on one line that gives no return ID. Returns it in lower case."""
     assert result.escaped is None, f"traceback: {result.escaped}"
-    assert result.code == 3 and "forced" in result.error
+    assert result.code == 3 and result.out == "", result
+    assert result.error.startswith("workbench failed closed: ") and result.error.count("\n") == 1
     names_import(result.error)
-    assert "nothing was imported" not in result.error.casefold()
+    return result.error.casefold()
+
+
+@pytest.mark.parametrize("after", ["unopenable", "unreadable"])
+def test_a_write_that_cannot_be_checked_is_not_confirmed(family, tmp_path, capsys, monkeypatch, clock, after):
+    """The write happened, but no connection can read it back, so the import cannot know."""
+    db, ticket = family
+    value, before = typical(ticket), returns(db)
+    path = written(tmp_path, value)
+    with commit_fault(monkeypatch, "lost", after):
+        result = run(capsys, db, path)
+        with pytest.raises(sqlite3.DatabaseError, match="unable to open|prohibited"):
+            returns(db)  # it really cannot be read at this point
+    assert returns(db) == [*before, expected_row(value)]
+    message = failed(result)
+    assert NOT_CONFIRMED in message and NOT_IMPORTED not in message
+
+
+DIFFERENT = {"ticket hash": (2, "1" * 64), "findings": (3, '["other"]'), "citations": (4, '["other"]'),
+             "uncertainties": (5, '["other"]'), "return hash": (6, "2" * 64)}
+
+
+@pytest.mark.parametrize("changed", DIFFERENT)
+def test_a_different_return_with_the_same_id_confirms_nothing(family, tmp_path, capsys, monkeypatch, clock, changed):
+    """The other row is put there with SQL. It makes SQLite skip the insert, then the commit's answer is lost."""
+    db, ticket = family
+    value = typical(ticket)
+    other = list(expected_row(value))
+    column, text = DIFFERENT[changed]
+    assert other[column] != text
+    other[column] = text
+    put_row(db, other)
+    before = returns(db)
+    path = written(tmp_path, value)
+    with commit_fault(monkeypatch, "lost"):
+        result = run(capsys, db, path)
+    assert returns(db) == before and before[-1][0] == expected_row(value)[0]
+    message = failed(result)
+    assert NOT_CONFIRMED in message and NOT_IMPORTED not in message
+
+
+@pytest.mark.parametrize("kind", ["hidden", "ended"])
+def test_a_write_no_other_connection_can_see_is_not_a_success(family, tmp_path, capsys, monkeypatch, clock, kind):
+    """"hidden" catches a check made on the importing connection, which still sees its own row.
+
+    Either honest message is allowed: whether reading no row proves that nothing was committed is
+    not decided.
+    """
+    db, ticket = family
+    before = returns(db)
+    path = written(tmp_path, typical(ticket))
+    with commit_fault(monkeypatch, kind):
+        result = run(capsys, db, path)
+    assert returns(db) == before
+    message = failed(result)
+    assert (NOT_CONFIRMED in message) != (NOT_IMPORTED in message)
+
+
+def test_a_commit_that_certainly_did_not_run_says_nothing_was_imported(family, tmp_path, capsys, monkeypatch, clock):
+    db, ticket = family
+    before = returns(db)
+    path = written(tmp_path, typical(ticket))
+    with commit_fault(monkeypatch, "refused"):
+        result = run(capsys, db, path)
+    assert returns(db) == before
+    message = failed(result)
+    assert NOT_IMPORTED in message and NOT_CONFIRMED not in message
+
+
+@pytest.mark.parametrize("kind, after", [("refused", "readable"), ("lost", "readable"), ("lost", "unopenable"),
+                                         ("lost", "unreadable"), ("hidden", "readable"), ("ended", "readable")])
+def test_the_write_is_never_tried_again(family, tmp_path, capsys, monkeypatch, clock, kind, after):
+    """Counts the inserts SQLite ran on every connection. How the error is reported is checked above."""
+    db, ticket = family
+    path = written(tmp_path, typical(ticket))
+    with commit_fault(monkeypatch, kind, after) as fault:
+        run(capsys, db, path)
+    assert fault.inserts() == 1
 
 
 def test_a_file_that_is_not_a_database_is_reported_plainly(family, tmp_path, capsys):
