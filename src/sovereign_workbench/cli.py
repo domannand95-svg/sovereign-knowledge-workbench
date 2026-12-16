@@ -517,7 +517,8 @@ def main(argv: list[str] | None = None) -> int:
                 with connect_review_batches(args.state_db) as database:
                     imported = import_review_rows(database, rows)
             except sqlite3.Error as error:
-                raise ValueError(f"Review CSV import stopped on a database error: {error}; "
+                where = "".join(f"{note}: " for note in getattr(error, "__notes__", ()))
+                raise ValueError(f"Review CSV import stopped on a database error: {where}{error}; "
                                  "nothing was imported") from error
             print(json.dumps({"imported": imported, "authority": "none"}, sort_keys=True))
             return 0

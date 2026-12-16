@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import csv
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1277,6 +1278,8 @@ def _check_review_columns(columns: tuple[str, ...]) -> None:
         detail.append("unexpected: " + ", ".join(shown))
     if not detail:
         detail.append("columns are out of order")
+    if len(columns) > len(REVIEW_COLUMNS):
+        detail.append(f"row 1 has {len(columns)} fields, over the limit of {len(REVIEW_COLUMNS)} fields")
     raise ValueError("Review CSV columns do not match the frozen contract (" + "; ".join(detail) + ")")
 
 
@@ -1317,6 +1320,16 @@ def read_review_csv(path: Path) -> list[dict[str, str | None]]:
         raise ValueError(f"Review CSV row {number} could not be parsed: {error}; nothing was imported") from error
 
 
+@contextmanager
+def _database_row(line: int):
+    """Note the row on a database error, keeping the error's type and SQLite code."""
+    try:
+        yield
+    except sqlite3.Error as error:
+        error.add_note(f"row {line}")
+        raise
+
+
 def import_review_csv(database: sqlite3.Connection, path: Path) -> int:
     """Import all decided rows, or none. Problems in the file are reported together."""
     return import_review_rows(database, read_review_csv(path))
@@ -1346,7 +1359,8 @@ def import_review_rows(database: sqlite3.Connection, rows: list[dict[str, str | 
             seen.setdefault(source_id, line)
         label = f"row {line} ({source or 'unknown source'})"
         try:
-            _validate_review_source_identity(database, row)
+            with _database_row(line):
+                _validate_review_source_identity(database, row)
         except ValueError:
             report(f"{label}: source identity does not match the batch "
                    "(batch_id, source_id or source_sha256 was changed)")
@@ -1365,21 +1379,28 @@ def import_review_rows(database: sqlite3.Connection, rows: list[dict[str, str | 
     try:
         database.execute("BEGIN IMMEDIATE")
         for line, row in enumerate(rows, start=2):
-            _validate_review_source_identity(database, row)
-            if not row["decision"].strip():
-                continue
-            values = _review_decision_values(database, row)
+            with _database_row(line):
+                _validate_review_source_identity(database, row)
+                if not row["decision"].strip():
+                    continue
+                values = _review_decision_values(database, row)
             # Every value is text. Rows that turn out to be stored already count too.
             stored += sum(len(value.encode("utf-8")) for value in values)
             if stored > REVIEW_CSV_STORED_BYTES:
                 raise ValueError(f"Review CSV row {line} would take the stored decisions over "
                                  f"{REVIEW_CSV_STORED_BYTES // MIB} MiB ({REVIEW_CSV_STORED_BYTES} bytes); "
                                  "nothing was imported")
-            imported += _insert_review_decision(database, values)
+            with _database_row(line):
+                imported += _insert_review_decision(database, values)
         database.commit()
+        # On a connection opened with autocommit=True, commit() and rollback() do nothing.
+        if database.in_transaction:
+            database.execute("COMMIT")
         return imported
     except BaseException:  # an interruption must not leave part of the import open
         database.rollback()
+        if database.in_transaction:
+            database.execute("ROLLBACK")
         raise
 
 
