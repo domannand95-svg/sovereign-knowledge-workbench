@@ -4,7 +4,7 @@ import argparse
 import json
 import sqlite3
 import sys
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 
 from .adapters import AdapterError, request_sovereign_authorization, validate_with_bki
@@ -323,15 +323,16 @@ def _import_family_evidence(state_db: Path, value: object) -> str:
     except ValueError as error:
         raise ValueError(f"{error}; nothing was imported") from error
     except sqlite3.Error as error:
-        row, still_open = getattr(error, "failed_commit", (None, True))
-        if row:
+        outcome = "nothing was imported"
+        if hasattr(error, "failed_commit"):
+            row, repeat, still_open = error.failed_commit
             try:
-                with closing(connect_readonly(state_db)) as check:
-                    if evidence_return_is_stored(check, row):
-                        return row[0]
+                if evidence_return_is_stored(state_db, row, repeat):
+                    return row[0]
             except (OSError, ValueError, sqlite3.Error):
                 pass  # it could not be read, so it is not confirmed
-        outcome = "nothing was imported" if still_open else "import outcome could not be confirmed."
+            outcome = ("nothing was imported by this attempt" if still_open
+                       else "import outcome could not be confirmed.")
         raise ValueError(f"database error: {error}; {outcome}") from error
     finally:
         if database is not None:

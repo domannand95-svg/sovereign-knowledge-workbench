@@ -7,9 +7,10 @@ import hashlib
 import json
 import re
 import sqlite3
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
+from urllib.parse import quote
 
 from .extract import extract_text_from_bytes
 
@@ -303,9 +304,9 @@ def read_evidence_return(path: Path) -> object:
 def import_evidence_return(database: sqlite3.Connection, value: dict[str, object]) -> str:
     """Import one return in a transaction of its own, or import nothing.
 
-    If the commit itself fails, the SQLite error is raised with ``failed_commit`` set to the row
-    and whether the transaction was still open, which shows that nothing was committed. If it was
-    not, the row may have been stored.
+    If the commit itself fails, the SQLite error is raised with ``failed_commit`` set to the row,
+    whether it was a repeat that SQLite ignored, and whether the transaction was still open, which
+    shows that nothing was committed. If it was not, the row may have been stored.
     """
     if database.in_transaction:
         raise RuntimeError("Family evidence import refused: the connection is already in a transaction")
@@ -334,14 +335,15 @@ def import_evidence_return(database: sqlite3.Connection, value: dict[str, object
                          f"({EVIDENCE_STORED_BYTES} bytes)")
     try:
         database.execute("BEGIN IMMEDIATE")
-        database.execute("INSERT OR IGNORE INTO archive_family_evidence_returns VALUES(?,?,?,?,?,?,?,?,?)", row)
+        inserted = database.execute(
+            "INSERT OR IGNORE INTO archive_family_evidence_returns VALUES(?,?,?,?,?,?,?,?,?)", row).rowcount
         try:
             database.commit()
             # On a connection opened with autocommit=True, commit() and rollback() do nothing.
             if database.in_transaction:
                 database.execute("COMMIT")
         except sqlite3.Error as error:
-            error.failed_commit = (row, database.in_transaction)
+            error.failed_commit = (row, inserted == 0, database.in_transaction)
             raise
     except BaseException:  # an interruption must not leave the import open
         # A failed rollback must not replace the error that says what happened to the commit.
@@ -353,10 +355,20 @@ def import_evidence_return(database: sqlite3.Connection, value: dict[str, object
     return return_id
 
 
-def evidence_return_is_stored(database: sqlite3.Connection, row: tuple[str, ...]) -> bool:
-    """Whether this exact return is stored. Only its import time, the last column, may differ."""
-    found = database.execute("SELECT * FROM archive_family_evidence_returns WHERE return_id=?", row[:1]).fetchone()
-    return found is not None and found[:-1] == row[:-1]
+def evidence_return_is_stored(state_db: Path, row: tuple[str, ...], repeat: bool) -> bool:
+    """Whether a fresh read-only connection finds this exact row.
+
+    Only a repeat may differ, and only in its import time, the last column. If the database cannot
+    be opened read-only this fails: unlike search, it never falls back to an ordinary connection.
+    """
+    location = Path(state_db).absolute().as_posix()
+    uri = "file://" + ("" if location.startswith("/") else "/") + quote(location, safe="/:") + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as database:
+        found = database.execute("SELECT * FROM archive_family_evidence_returns WHERE return_id=?",
+                                 row[:1]).fetchone()
+    if found is None:
+        return False
+    return found[:-1] == row[:-1] if repeat else found == row
 
 
 def propose_synthesis(database: sqlite3.Connection, family_id: str) -> dict[str, object]:
