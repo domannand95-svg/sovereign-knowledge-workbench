@@ -31,7 +31,8 @@ from .review_batches import _check_limit as check_batch_limit
 from .review_batches import export_research_tickets, export_staging_manifest, export_training_split
 from .review_batches import list_intake_roots, register_intake_root
 from .search import connect_readonly, search_archive
-from .review_batches import import_dataset_allocations, import_research_evidence_returns
+from .review_batches import import_dataset_allocations
+from .review_batches import import_research_lines, read_research_returns, research_returns_are_stored
 from .intake import scan_files
 from .analysis import classify, privacy_findings
 from .epistemic import assess
@@ -339,6 +340,34 @@ def _import_family_evidence(state_db: Path, value: object) -> str:
             database.close()
 
 
+def _import_research_returns(state_db: Path, lines: list[tuple[int, bytes]]) -> int:
+    """Import the file's returns, and after a failed commit say no more than is known. Never tries again."""
+    database = None
+    try:
+        database = connect_review_batches(state_db)
+        return import_research_lines(database, lines)
+    except ValueError as error:
+        raise ValueError(f"{error}; nothing was imported") from error
+    except sqlite3.Error as error:
+        outcome = "nothing was imported"
+        if hasattr(error, "failed_commit"):
+            batch, imported, still_open = error.failed_commit
+            # If the commit did not run, no new row is from this attempt, whoever has stored it since.
+            possible = not still_open or all(repeat for _, repeat in batch)
+            try:
+                if possible and not database.in_transaction and research_returns_are_stored(state_db, batch):
+                    return imported
+            except (OSError, ValueError, sqlite3.Error):
+                pass  # it could not be read, so it is not confirmed
+            outcome = ("nothing was imported by this attempt" if still_open
+                       else "import outcome could not be confirmed.")
+        detail = "; ".join([*getattr(error, "__notes__", ()), str(error)])
+        raise ValueError(f"database error: {detail}; {outcome}") from error
+    finally:
+        if database is not None:
+            database.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     _use_utf8_output()
     args = parser().parse_args(argv)
@@ -584,9 +613,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"tickets": export_research_tickets(database, args.output), "authority": "none"}, sort_keys=True))
             return 0
         if args.command == "archive-research-import":
-            with connect_review_batches(args.state_db) as database:
-                imported = import_research_evidence_returns(database, args.input)
-                print(json.dumps({"imported": imported, "authority": "none"}, sort_keys=True))
+            with _names_command(args.command):
+                # The file is checked before the database is opened, or created.
+                imported = _import_research_returns(args.state_db, read_research_returns(args.input))
+            print(json.dumps({"imported": imported, "authority": "none"}, sort_keys=True))
             return 0
         if args.command == "archive-staging-manifest":
             with connect_review_batches(args.state_db) as database:

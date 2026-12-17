@@ -4,14 +4,16 @@ from .private_paths import connect_state
 
 import hashlib
 import json
+import re
 import sqlite3
 import csv
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from .analysis import NOT_STORED_SUMMARY, stored_summary
-from .bounded_import import MIB, RecordLines, RecordTooLarge, read_import
+from .bounded_import import MIB, RecordLines, RecordTooLarge, read_import, scan_json
 from .model import FileRecord
 
 
@@ -1513,54 +1515,169 @@ def _expected_ticket(database: sqlite3.Connection, ticket_id: str) -> dict[str, 
     return _research_ticket(*rows[0])
 
 
+# Provisional limits from design contract v0.2. The first group is checked before the database is opened.
+RESEARCH_FILE_BYTES = 8 * MIB
+RESEARCH_LINE_BYTES = MIB  # with the line's own ending, and for blank lines too
+RESEARCH_LINES = 1_000  # that are not blank
+RESEARCH_LINE_DEPTH = 16
+RESEARCH_LINE_VALUES = 20_000
+RESEARCH_STRING_BYTES = 256 * 1024
+RESEARCH_LIST_ITEMS = 1_000
+RESEARCH_STORED_BYTES = 16 * MIB  # for the whole file
+
+RESEARCH_TEXT_FIELDS = ("ticket_id", "ticket_sha256", "source_id", "source_sha256", "question",
+                        "provider", "model", "completed_at", "return_sha256")
+RESEARCH_LIST_FIELDS = ("findings", "citations", "contradictory_evidence", "uncertainties")
+
+# One physical line with its ending: LF, CRLF or CR, as Python's text files split them. Other
+# separators, such as U+2028, are text. Nothing here backtracks.
+_PHYSICAL_LINE = re.compile(rb"[^\r\n]*+(?:\r\n?+|\n)|[^\r\n]++")
+
+
+def read_research_returns(path: Path) -> list[tuple[int, bytes]]:
+    """Read the lines that are not blank, with their line numbers, without opening the database.
+
+    The limits on the file and on each line are checked here, before any JSON is parsed.
+    """
+    data = read_import(path, RESEARCH_FILE_BYTES, "Research returns")
+    lines: list[tuple[int, bytes]] = []
+    for number, found in enumerate(_PHYSICAL_LINE.finditer(data), start=1):
+        if found.end() - found.start() > RESEARCH_LINE_BYTES:
+            raise ValueError(f"Research return line {number} is over {RESEARCH_LINE_BYTES // MIB} MiB "
+                             f"({RESEARCH_LINE_BYTES} bytes)")
+        line = found[0]
+        try:
+            if not line.decode("utf-8").strip():
+                continue
+        except UnicodeDecodeError as error:
+            raise ValueError(f"Research return line {number} is not valid UTF-8 text") from error
+        if len(lines) == RESEARCH_LINES:
+            raise ValueError(f"Research returns have more than {RESEARCH_LINES} lines that are not blank")
+        with _research_line(number):
+            scan_json(line, max_depth=RESEARCH_LINE_DEPTH, max_values=RESEARCH_LINE_VALUES,
+                      max_string=RESEARCH_STRING_BYTES)
+        lines.append((number, line))
+    return lines
+
+
+@contextmanager
+def _research_line(number: int):
+    """Name the line in an error. A database error keeps its type and SQLite code."""
+    try:
+        yield
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Research return line {number} is not valid JSON") from error
+    except ValueError as error:
+        raise ValueError(f"Research return line {number}: {error}") from error
+    except sqlite3.Error as error:
+        error.add_note(f"line {number}")
+        raise
+
+
+def _research_return_row(database: sqlite3.Connection, line: bytes) -> tuple[str, ...]:
+    """Check one return against its ticket, and give the row to store."""
+    value = json.loads(line.decode("utf-8"))
+    if not isinstance(value, dict) or set(value) != RESEARCH_RETURN_FIELDS:
+        raise ValueError("Research return fields do not match the frozen contract")
+    if value["contract_version"] != "sovereign.workbench.research-evidence-return.v1":
+        raise ValueError("Unsupported research evidence return contract")
+    if value["authority"] != "NONE":
+        raise ValueError("Research evidence returns must have no authority")
+    for field in RESEARCH_TEXT_FIELDS:
+        if not isinstance(value[field], str) or not value[field].strip():
+            raise ValueError(f"Research return {field} must be non-empty text")
+    for field in RESEARCH_LIST_FIELDS:
+        if not isinstance(value[field], list):
+            raise ValueError(f"Research return {field} must be a list")
+    for field in RESEARCH_LIST_FIELDS:
+        if len(value[field]) > RESEARCH_LIST_ITEMS:
+            raise ValueError(f"Research return {field} has more than {RESEARCH_LIST_ITEMS} items")
+    expected = _expected_ticket(database, value["ticket_id"])
+    for field in ("ticket_id", "ticket_sha256", "source_id", "source_sha256", "question"):
+        if value[field] != expected[field]:
+            raise ValueError(f"Research return {field} does not match its frozen ticket")
+    hash_input = {key: value[key] for key in RESEARCH_RETURN_FIELDS - {"return_sha256"}}
+    canonical = json.dumps(hash_input, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    calculated = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if value["return_sha256"] != calculated:
+        raise ValueError("Research return package hash is invalid")
+    return (f"RR-{calculated[:24]}", value["ticket_id"], value["ticket_sha256"], value["source_id"],
+            value["source_sha256"], value["question"], value["provider"], value["model"], value["completed_at"],
+            *(json.dumps(value[field], ensure_ascii=False, sort_keys=True) for field in RESEARCH_LIST_FIELDS),
+            calculated, "NONE", _now())
+
+
+def _require_no_transaction(database: sqlite3.Connection) -> None:
+    if database.in_transaction:
+        raise RuntimeError("Research-return import refused: the connection is already in a transaction")
+
+
 def import_research_evidence_returns(database: sqlite3.Connection, input_path: Path) -> int:
     """Append hash-bound provider evidence; never changes review or operational authority."""
-    imported = 0
-    with input_path.open(encoding="utf-8") as stream:
-        for line_number, line in enumerate(stream, start=1):
-            if not line.strip():
-                continue
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Research return line {line_number} is not valid JSON") from exc
-            if not isinstance(value, dict) or set(value) != RESEARCH_RETURN_FIELDS:
-                raise ValueError("Research return fields do not match the frozen contract")
-            if value["contract_version"] != "sovereign.workbench.research-evidence-return.v1":
-                raise ValueError("Unsupported research evidence return contract")
-            if value["authority"] != "NONE":
-                raise ValueError("Research evidence returns must have no authority")
-            for field in ("ticket_id", "ticket_sha256", "source_id", "source_sha256",
-                          "question", "provider", "model", "completed_at", "return_sha256"):
-                if not isinstance(value[field], str) or not value[field].strip():
-                    raise ValueError(f"Research return {field} must be non-empty text")
-            for field in ("findings", "citations", "contradictory_evidence", "uncertainties"):
-                if not isinstance(value[field], list):
-                    raise ValueError(f"Research return {field} must be a list")
-            expected = _expected_ticket(database, value["ticket_id"])
-            for field in ("ticket_id", "ticket_sha256", "source_id", "source_sha256", "question"):
-                if value[field] != expected[field]:
-                    raise ValueError(f"Research return {field} does not match its frozen ticket")
-            hash_input = {key: value[key] for key in sorted(RESEARCH_RETURN_FIELDS - {"return_sha256"})}
-            canonical = json.dumps(hash_input, ensure_ascii=False, sort_keys=True,
-                                   separators=(",", ":"))
-            calculated = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            if value["return_sha256"] != calculated:
-                raise ValueError("Research return package hash is invalid")
-            return_id = f"RR-{calculated[:24]}"
-            cursor = database.execute(
-                "INSERT OR IGNORE INTO archive_research_evidence_returns VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (return_id, value["ticket_id"], value["ticket_sha256"], value["source_id"],
-                 value["source_sha256"], value["question"], value["provider"], value["model"],
-                 value["completed_at"], json.dumps(value["findings"], ensure_ascii=False, sort_keys=True),
-                 json.dumps(value["citations"], ensure_ascii=False, sort_keys=True),
-                 json.dumps(value["contradictory_evidence"], ensure_ascii=False, sort_keys=True),
-                 json.dumps(value["uncertainties"], ensure_ascii=False, sort_keys=True),
-                 calculated, "NONE", _now()),
-            )
-            imported += cursor.rowcount
-    database.commit()
-    return imported
+    _require_no_transaction(database)
+    return import_research_lines(database, read_research_returns(input_path))
+
+
+def import_research_lines(database: sqlite3.Connection, lines: list[tuple[int, bytes]]) -> int:
+    """Import lines from read_research_returns in one transaction of its own, or import nothing.
+
+    If the commit fails, the error's ``failed_commit`` holds what is needed to find out what was saved:
+    each row with whether it was stored before this import, the number of new rows, and whether
+    the transaction was still open, in which case nothing was committed.
+    """
+    _require_no_transaction(database)
+    imported = stored = 0
+    batch: dict[str, tuple[tuple[str, ...], bool]] = {}
+    try:
+        database.execute("BEGIN IMMEDIATE")
+        for number, line in lines:
+            with _research_line(number):
+                row = _research_return_row(database, line)
+                # Every value is text. Rows that turn out to be stored already count too.
+                stored += sum(len(value.encode("utf-8")) for value in row)
+                if stored > RESEARCH_STORED_BYTES:
+                    raise ValueError(f"the stored returns would be over {RESEARCH_STORED_BYTES // MIB} MiB "
+                                     f"({RESEARCH_STORED_BYTES} bytes)")
+                new = database.execute("INSERT OR IGNORE INTO archive_research_evidence_returns "
+                                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row).rowcount
+            imported += new
+            # A return repeated in this file is judged by its first line, which may have stored it.
+            batch.setdefault(row[0], (row, not new))
+        try:
+            database.commit()
+            # On a connection opened with autocommit=True, commit() and rollback() do nothing.
+            if database.in_transaction:
+                database.execute("COMMIT")
+        except sqlite3.Error as error:
+            error.failed_commit = (list(batch.values()), imported, database.in_transaction)
+            raise
+        return imported
+    except BaseException as error:  # an interruption must not leave part of the import open
+        try:
+            database.rollback()
+            if database.in_transaction:
+                database.execute("ROLLBACK")
+        except sqlite3.Error as failure:  # report the first error, which says what went wrong
+            error.add_note(f"the rollback also failed: {failure}")
+        raise
+
+
+def research_returns_are_stored(state_db: Path, batch: list[tuple[tuple[str, ...], bool]]) -> bool:
+    """Whether one fresh read-only connection finds every row, exactly, at one moment.
+
+    Only a row that was stored before the import may differ, and only in its import time, the last
+    column. If the database cannot be opened read-only this fails, with no other way in.
+    """
+    location = Path(state_db).absolute().as_posix()
+    uri = "file://" + ("" if location.startswith("/") else "/") + quote(location, safe="/:") + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as database:
+        database.execute("BEGIN")  # so that every read sees the same snapshot
+        for row, repeat in batch:
+            found = database.execute("SELECT * FROM archive_research_evidence_returns WHERE return_id=?",
+                                     row[:1]).fetchone()
+            if found is None or (found[:-1] != row[:-1] if repeat else found != row):
+                return False
+    return True
 
 
 DATASET_ALLOCATION_FIELDS = {
