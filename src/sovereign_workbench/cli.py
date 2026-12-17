@@ -346,16 +346,19 @@ def _import_research_returns(state_db: Path, lines: list[tuple[int, bytes]]) -> 
     try:
         database = connect_review_batches(state_db)
         return import_research_lines(database, lines)
-    except ValueError as error:
-        raise ValueError(f"{error}; nothing was imported") from error
+    except ValueError as error:  # the commit was never reached
+        detail = "; ".join([str(error), *getattr(error, "__notes__", ())])
+        raise ValueError(f"{detail}; nothing was imported") from error
     except sqlite3.Error as error:
         outcome = "nothing was imported"
         if hasattr(error, "failed_commit"):
             batch, imported, still_open = error.failed_commit
             # If the commit did not run, no new row is from this attempt, whoever has stored it since.
             possible = not still_open or all(repeat for _, repeat in batch)
+            # After a failed rollback nothing is read back, even if no transaction seems to be open.
+            ended = not database.in_transaction and not hasattr(error, "rollback_failed")
             try:
-                if possible and not database.in_transaction and research_returns_are_stored(state_db, batch):
+                if possible and ended and research_returns_are_stored(state_db, batch):
                     return imported
             except (OSError, ValueError, sqlite3.Error):
                 pass  # it could not be read, so it is not confirmed

@@ -1552,7 +1552,8 @@ def read_research_returns(path: Path) -> list[tuple[int, bytes]]:
         except UnicodeDecodeError as error:
             raise ValueError(f"Research return line {number} is not valid UTF-8 text") from error
         if len(lines) == RESEARCH_LINES:
-            raise ValueError(f"Research returns have more than {RESEARCH_LINES} lines that are not blank")
+            raise ValueError(f"Research return line {number} is over the limit of {RESEARCH_LINES} lines "
+                             "that are not blank")
         with _research_line(number):
             scan_json(line, max_depth=RESEARCH_LINE_DEPTH, max_values=RESEARCH_LINE_VALUES,
                       max_string=RESEARCH_STRING_BYTES)
@@ -1623,7 +1624,8 @@ def import_research_lines(database: sqlite3.Connection, lines: list[tuple[int, b
 
     If the commit fails, the error's ``failed_commit`` holds what is needed to find out what was saved:
     each row with whether it was stored before this import, the number of new rows, and whether
-    the transaction was still open, in which case nothing was committed.
+    the transaction was still open, in which case nothing was committed. If the rollback fails as
+    well, the error has ``rollback_failed`` and a note that says why.
     """
     _require_no_transaction(database)
     imported = stored = 0
@@ -1658,6 +1660,7 @@ def import_research_lines(database: sqlite3.Connection, lines: list[tuple[int, b
             if database.in_transaction:
                 database.execute("ROLLBACK")
         except sqlite3.Error as failure:  # report the first error, which says what went wrong
+            error.rollback_failed = True
             error.add_note(f"the rollback also failed: {failure}")
         raise
 
