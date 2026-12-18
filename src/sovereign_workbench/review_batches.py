@@ -3,6 +3,7 @@ from __future__ import annotations
 from .private_paths import connect_state
 
 import hashlib
+import io
 import json
 import re
 import sqlite3
@@ -1683,6 +1684,7 @@ def research_returns_are_stored(state_db: Path, batch: list[tuple[tuple[str, ...
     return True
 
 
+DATASET_ALLOCATION_FILE_BYTES = 8 * MIB
 DATASET_ALLOCATION_FIELDS = {
     "contract_version", "source_id", "source_sha256", "source_family_id", "allocation",
     "behavior_category", "reviewer", "reason", "allocation_sha256",
@@ -1705,11 +1707,19 @@ def _trusted_splits(database):
     return check
 
 
+def read_dataset_allocations(path: Path) -> bytes:
+    return read_import(path, DATASET_ALLOCATION_FILE_BYTES, "archive-dataset-allocate")
+
+
 def import_dataset_allocations(database: sqlite3.Connection, input_path: Path) -> int:
+    return import_dataset_allocation_bytes(database, read_dataset_allocations(input_path))
+
+
+def import_dataset_allocation_bytes(database: sqlite3.Connection, data: bytes) -> int:
     """Append human dataset allocations without granting training execution authority."""
     check_split = _trusted_splits(database)
     imported = 0
-    with input_path.open(encoding="utf-8") as stream:
+    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, start=1):
             if not line.strip():
                 continue
