@@ -11,4 +11,4 @@ def test_unterminated_reason_keeps_parser_refusal(tmp_path):
     assert "JSON parse" in events
     assert result.returncode == 3
     assert result.stdout == ""
-    assert result.stderr == "workbench failed closed: Dataset allocation line 2 is not valid JSON\n"
+    assert result.stderr == "workbench failed closed: archive-dataset-allocate: physical line 2: invalid JSON. Nothing was imported\n"
