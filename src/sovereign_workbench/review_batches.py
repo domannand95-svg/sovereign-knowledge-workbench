@@ -1688,6 +1688,7 @@ DATASET_ALLOCATION_FILE_BYTES = 8 * MIB
 DATASET_ALLOCATION_LINE_BYTES = 64 * 1024
 DATASET_ALLOCATION_NONBLANK_LINES = 10_000
 DATASET_ALLOCATION_MAX_DEPTH = 2
+DATASET_ALLOCATION_MAX_VALUES = 32
 DATASET_ALLOCATION_FIELDS = {
     "contract_version", "source_id", "source_sha256", "source_family_id", "allocation",
     "behavior_category", "reviewer", "reason", "allocation_sha256",
@@ -1734,6 +1735,32 @@ def _check_allocation_nesting(line: bytes, number: int) -> None:
             depth -= 1
 
 
+# Skip keys and closing delimiters. Match each string or bare scalar as one
+# token, including the non-finite numbers accepted by Python's json.loads.
+_ALLOCATION_VALUE_TOKEN = re.compile(
+    rb'"[^"\\]*+(?:\\.[^"\\]*+)*+"(?P<key>[ \t]*+:)?+'
+    rb'|[\[{]'
+    rb'|(?:true|false|null|NaN|-?Infinity|-?\d++(?:\.\d++)?+(?:[eE][+-]?\d++)?+)(?=[\s,\]}]|\Z)'
+    rb'|(?P<unknown>[^\s,\]}:])'
+)
+
+
+def _check_allocation_values(line: bytes, number: int) -> None:
+    """Count values without building them or diagnosing malformed JSON."""
+    values = 0
+    for token in _ALLOCATION_VALUE_TOKEN.finditer(line):
+        if token.lastgroup == "unknown":
+            return  # Leave unrecognized text, including unterminated strings, to json.loads.
+        if token.lastgroup == "key":
+            continue
+        values += 1
+        if values > DATASET_ALLOCATION_MAX_VALUES:
+            raise ValueError(
+                f"archive-dataset-allocate: physical line {number} exceeds the "
+                f"limit of {DATASET_ALLOCATION_MAX_VALUES} JSON values"
+            )
+
+
 def read_dataset_allocations(path: Path) -> bytes:
     data = read_import(path, DATASET_ALLOCATION_FILE_BYTES, "archive-dataset-allocate")
     # End offsets include the original terminator. EOF also checks a final partial line.
@@ -1768,13 +1795,13 @@ def read_dataset_allocations(path: Path) -> bytes:
                 f"{DATASET_ALLOCATION_NONBLANK_LINES:,} non-blank lines"
             )
 
-    # Preserve precedence: finish UTF-8 and non-blank count checks for the
-    # whole input before checking nesting on the same physical lines.
-    start = 0
-    for number, boundary in enumerate(endings.finditer(data), start=1):
-        if boundary.start() > start:
-            _check_allocation_nesting(data[start:boundary.start()], number)
-        start = boundary.end()
+    # Complete nesting checks across the whole file before counting any values.
+    for check in (_check_allocation_nesting, _check_allocation_values):
+        start = 0
+        for number, boundary in enumerate(endings.finditer(data), start=1):
+            if boundary.start() > start:
+                check(data[start:boundary.start()], number)
+            start = boundary.end()
     return data
 
 
