@@ -1687,6 +1687,7 @@ def research_returns_are_stored(state_db: Path, batch: list[tuple[tuple[str, ...
 DATASET_ALLOCATION_FILE_BYTES = 8 * MIB
 DATASET_ALLOCATION_LINE_BYTES = 64 * 1024
 DATASET_ALLOCATION_NONBLANK_LINES = 10_000
+DATASET_ALLOCATION_MAX_DEPTH = 2
 DATASET_ALLOCATION_FIELDS = {
     "contract_version", "source_id", "source_sha256", "source_family_id", "allocation",
     "behavior_category", "reviewer", "reason", "allocation_sha256",
@@ -1707,6 +1708,30 @@ def _trusted_splits(database):
     for source, allocation in database.execute("SELECT source_id,allocation FROM archive_dataset_allocations"):
         check(source, allocation)
     return check
+
+
+def _check_allocation_nesting(line: bytes, number: int) -> None:
+    """Check container depth only. Leave syntax errors to json.loads."""
+    depth = 0
+    quoted = False
+    characters = iter(line)
+    for byte in characters:
+        if quoted:
+            if byte == ord("\\"):
+                next(characters, None)  # Skip an escaped quote or backslash too.
+            elif byte == ord('"'):
+                quoted = False
+        elif byte == ord('"'):
+            quoted = True
+        elif byte in b"[{":
+            depth += 1
+            if depth > DATASET_ALLOCATION_MAX_DEPTH:
+                raise ValueError(
+                    f"archive-dataset-allocate: physical line {number} exceeds the "
+                    f"JSON nesting limit of {DATASET_ALLOCATION_MAX_DEPTH} levels"
+                )
+        elif byte in b"]}" and depth:
+            depth -= 1
 
 
 def read_dataset_allocations(path: Path) -> bytes:
@@ -1742,6 +1767,14 @@ def read_dataset_allocations(path: Path) -> bytes:
                 f"archive-dataset-allocate: physical line {number} exceeds the limit of "
                 f"{DATASET_ALLOCATION_NONBLANK_LINES:,} non-blank lines"
             )
+
+    # Preserve precedence: finish UTF-8 and non-blank count checks for the
+    # whole input before checking nesting on the same physical lines.
+    start = 0
+    for number, boundary in enumerate(endings.finditer(data), start=1):
+        if boundary.start() > start:
+            _check_allocation_nesting(data[start:boundary.start()], number)
+        start = boundary.end()
     return data
 
 
