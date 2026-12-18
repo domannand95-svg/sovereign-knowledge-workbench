@@ -6,6 +6,7 @@ import sqlite3
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+from traceback import walk_tb
 
 from .adapters import AdapterError, request_sovereign_authorization, validate_with_bki
 from .package import build_review_package, canonical_json, write_review_package
@@ -31,7 +32,8 @@ from .review_batches import _check_limit as check_batch_limit
 from .review_batches import export_research_tickets, export_staging_manifest, export_training_split
 from .review_batches import list_intake_roots, register_intake_root
 from .search import connect_readonly, search_archive
-from .review_batches import import_dataset_allocation_bytes, read_dataset_allocations
+from .bounded_import import MIB, _absolute
+from .review_batches import DATASET_ALLOCATION_FILE_BYTES, import_dataset_allocation_bytes, read_dataset_allocations
 from .review_batches import import_research_lines, read_research_returns, research_returns_are_stored
 from .intake import scan_files
 from .analysis import classify, privacy_findings
@@ -630,7 +632,21 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(export_training_split(database, args.train, args.evaluation), sort_keys=True))
             return 0
         if args.command == "archive-dataset-allocate":
-            data = read_dataset_allocations(args.input)
+            try:
+                data = read_dataset_allocations(args.input)
+            except OSError as error:
+                cause = error.__cause__
+                # Only _absolute checks a folder before dropping it for "..".
+                # A missing final file also raises FileNotFoundError, in read_regular.
+                if not (isinstance(cause, FileNotFoundError) and cause.filename is not None
+                        and any(frame.f_code is _absolute.__code__ for frame, _ in walk_tb(cause.__traceback__))):
+                    raise
+                limit = DATASET_ALLOCATION_FILE_BYTES
+                raise ValueError(
+                    f"{args.command} could not be read. It must be a regular file of at most "
+                    f"{limit // MIB} MiB ({limit} bytes), not reached through a link. "
+                    "A folder in the input path does not exist."
+                ) from None
             with connect_review_batches(args.state_db) as database:
                 imported = import_dataset_allocation_bytes(database, data)
                 print(json.dumps({"imported": imported, "authority": "none",
