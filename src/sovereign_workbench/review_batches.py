@@ -1686,6 +1686,7 @@ def research_returns_are_stored(state_db: Path, batch: list[tuple[tuple[str, ...
 
 DATASET_ALLOCATION_FILE_BYTES = 8 * MIB
 DATASET_ALLOCATION_LINE_BYTES = 64 * 1024
+DATASET_ALLOCATION_NONBLANK_LINES = 10_000
 DATASET_ALLOCATION_FIELDS = {
     "contract_version", "source_id", "source_sha256", "source_family_id", "allocation",
     "behavior_category", "reviewer", "reason", "allocation_sha256",
@@ -1712,13 +1713,35 @@ def read_dataset_allocations(path: Path) -> bytes:
     data = read_import(path, DATASET_ALLOCATION_FILE_BYTES, "archive-dataset-allocate")
     # End offsets include the original terminator. EOF also checks a final partial line.
     start = 0
-    for number, boundary in enumerate(re.finditer(rb"\r\n?|\n|\Z", data), start=1):
+    endings = re.compile(rb"\r\n?|\n|\Z")
+    for number, boundary in enumerate(endings.finditer(data), start=1):
         if boundary.end() - start > DATASET_ALLOCATION_LINE_BYTES:
             raise ValueError(
                 f"archive-dataset-allocate: physical line {number} exceeds the "
                 f"{DATASET_ALLOCATION_LINE_BYTES // 1024} KiB line limit"
             )
         start = boundary.end()
+
+    # Finish both raw byte checks before decoding. Use the same physical boundaries
+    # so decoding cannot read ahead past the first excess non-blank line.
+    nonblank = 0
+    start = 0
+    for number, boundary in enumerate(endings.finditer(data), start=1):
+        try:
+            line = data[start:boundary.start()].decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(
+                f"archive-dataset-allocate: invalid UTF-8 on physical line {number}"
+            ) from None
+        start = boundary.end()
+        if not line.strip():
+            continue
+        nonblank += 1
+        if nonblank > DATASET_ALLOCATION_NONBLANK_LINES:
+            raise ValueError(
+                f"archive-dataset-allocate: physical line {number} exceeds the limit of "
+                f"{DATASET_ALLOCATION_NONBLANK_LINES:,} non-blank lines"
+            )
     return data
 
 
