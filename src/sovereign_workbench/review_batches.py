@@ -1854,9 +1854,6 @@ def import_dataset_allocation_bytes(database: sqlite3.Connection, data: bytes) -
         if active:
             database.execute("ROLLBACK")
         if isinstance(exc, json.JSONDecodeError) and line_number is not None:
-            if not stored:
-                # Preserve the existing parser diagnostic before the first write.
-                raise ValueError(f"Dataset allocation line {line_number} is not valid JSON") from exc
             reason = "invalid JSON"
         elif isinstance(exc, sqlite3.Error):
             reason = "SQLite error during COMMIT" if committing else "SQLite database error"
