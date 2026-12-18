@@ -137,7 +137,17 @@ def test_accept_file_size(reviewed, tmp_path, size):
 
 
 def snapshot(directory):
-    return {p.name: p.read_bytes() for p in directory.iterdir()}
+    # On POSIX, closing a raw descriptor can release the connection owner's
+    # SQLite locks. Read bytes in a separate process with no SQLite connection.
+    reader = """
+import base64, json, sys
+from pathlib import Path
+print(json.dumps({p.name: base64.b64encode(p.read_bytes()).decode("ascii")
+                  for p in Path(sys.argv[1]).iterdir()}))
+"""
+    return json.loads(subprocess.check_output(
+        [sys.executable, "-I", "-B", "-c", reader, str(directory)]
+    ))
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["absent", "existing"])
