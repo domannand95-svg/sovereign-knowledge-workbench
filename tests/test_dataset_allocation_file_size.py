@@ -163,7 +163,9 @@ def test_refuse_one_byte_over_before_parse_or_open(reviewed, tmp_path, existing)
     changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
     print(f"before={sorted(before)} after={sorted(after)} changed={changed}")
     error = result.stderr
-    contents = {s for item in allocations for s in (*item.keys(), *item.values())}
+    # Bare field names like "allocation" also occur in ordinary CLI diagnostics.
+    contents = {s for item in allocations for s in item.values()}
+    contents.update(json.dumps(key) for key in allocations[0])
     checks = {
         "no SQLite open": "sqlite3.connect" not in events,
         "no JSON parsing": "JSON parse" not in events,
