@@ -1689,6 +1689,7 @@ DATASET_ALLOCATION_LINE_BYTES = 64 * 1024
 DATASET_ALLOCATION_NONBLANK_LINES = 10_000
 DATASET_ALLOCATION_MAX_DEPTH = 2
 DATASET_ALLOCATION_MAX_VALUES = 32
+DATASET_ALLOCATION_STORED_BYTES = 6 * MIB
 DATASET_ALLOCATION_FIELDS = {
     "contract_version", "source_id", "source_sha256", "source_family_id", "allocation",
     "behavior_category", "reviewer", "reason", "allocation_sha256",
@@ -1810,73 +1811,117 @@ def import_dataset_allocations(database: sqlite3.Connection, input_path: Path) -
 
 
 def import_dataset_allocation_bytes(database: sqlite3.Connection, data: bytes) -> int:
-    """Append human dataset allocations without granting training execution authority."""
-    check_split = _trusted_splits(database)
-    imported = 0
-    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8") as stream:
-        for line_number, line in enumerate(stream, start=1):
-            if not line.strip():
-                continue
-            try:
+    """Append human allocations atomically without granting training execution authority."""
+    command = "archive-dataset-allocate"
+    if database.in_transaction:
+        raise ValueError(f"{command}: the connection is already in a transaction")
+
+    imported = stored = 0
+    line_number = None
+    committing = False
+    try:
+        database.execute("BEGIN")
+        check_split = _trusted_splits(database)
+        with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8") as stream:
+            for line_number, line in enumerate(stream, start=1):
+                if not line.strip():
+                    continue
                 value = json.loads(line)
-            except json.JSONDecodeError as exc:
+                bound = _allocation_bindings(database, value, check_split)
+                # Charge attempts, including rows SQLite will ignore. Never regenerate
+                # the timestamp or reformat a field between accounting and binding.
+                stored += sum(len(field.encode("utf-8")) for field in bound)
+                if stored > DATASET_ALLOCATION_STORED_BYTES:
+                    raise ValueError(
+                        f"stored allocations exceed {DATASET_ALLOCATION_STORED_BYTES // MIB} MiB "
+                        f"({DATASET_ALLOCATION_STORED_BYTES} bytes)"
+                    )
+                try:
+                    cursor = database.execute(
+                        "INSERT OR IGNORE INTO archive_dataset_allocations VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        bound,
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise ValueError("A source already has a different immutable dataset allocation") from exc
+                imported += cursor.rowcount
+
+        line_number = None
+        committing = True
+        database.execute("COMMIT")
+    except BaseException as exc:
+        # Explicit SQL also works when Python's connection autocommit is enabled.
+        active = database.in_transaction
+        if active:
+            database.execute("ROLLBACK")
+        if isinstance(exc, json.JSONDecodeError) and line_number is not None:
+            if not stored:
+                # Preserve the existing parser diagnostic before the first write.
                 raise ValueError(f"Dataset allocation line {line_number} is not valid JSON") from exc
-            if not isinstance(value, dict) or set(value) != DATASET_ALLOCATION_FIELDS:
-                raise ValueError("Dataset allocation fields do not match the frozen contract")
-            if value["contract_version"] != "sovereign.workbench.dataset-allocation.v1":
-                raise ValueError("Unsupported dataset allocation contract")
-            for field in ("source_id", "source_sha256", "source_family_id", "allocation",
-                          "behavior_category", "reviewer", "reason", "allocation_sha256"):
-                if not isinstance(value[field], str) or not value[field].strip():
-                    raise ValueError(f"Dataset allocation {field} must be non-empty text")
-            if value["allocation"] not in DATASET_ALLOCATIONS:
-                raise ValueError("Dataset allocation has an invalid controlled value")
-            if value["behavior_category"] not in BEHAVIOR_CATEGORIES:
-                raise ValueError("Dataset allocation behavior category is invalid")
-            source = database.execute(
-                "SELECT source_sha256 FROM review_sources WHERE source_id=?", (value["source_id"],)
-            ).fetchone()
-            if not source or source[0] != value["source_sha256"]:
-                raise ValueError("Dataset allocation source identity mismatch")
-            latest = database.execute(
-                "SELECT decision,privacy_status,canonical_status FROM archive_review_decisions "
-                "WHERE source_id=? ORDER BY decided_at DESC,decision_id DESC LIMIT 1",
-                (value["source_id"],),
-            ).fetchone()
-            if not latest:
-                raise ValueError("Dataset allocation requires a human review decision")
-            if value["allocation"] in {"TRAIN_ELIGIBLE", "HELD_OUT_LOCKED"}:
-                if latest[1] != "Reviewed":
-                    raise ValueError("Training and held-out allocations require a privacy-reviewed source")
-            check_split(value["source_id"], value["allocation"])
-            family_splits = database.execute(
-                "SELECT DISTINCT allocation FROM archive_dataset_allocations WHERE source_family_id=? "
-                "AND allocation IN ('TRAIN_ELIGIBLE','HELD_OUT_LOCKED')",
-                (value["source_family_id"],),
-            ).fetchall()
-            desired = value["allocation"]
-            if family_splits and desired in {"TRAIN_ELIGIBLE", "HELD_OUT_LOCKED"}:
-                if any(row[0] != desired for row in family_splits):
-                    raise ValueError("A source family cannot cross the train and held-out boundary")
-            hash_input = {key: value[key] for key in sorted(DATASET_ALLOCATION_FIELDS - {"allocation_sha256"})}
-            canonical = json.dumps(hash_input, ensure_ascii=False, sort_keys=True,
-                                   separators=(",", ":"))
-            calculated = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            if value["allocation_sha256"] != calculated:
-                raise ValueError("Dataset allocation hash is invalid")
-            allocation_id = f"DA-{calculated[:24]}"
-            try:
-                cursor = database.execute(
-                    "INSERT OR IGNORE INTO archive_dataset_allocations VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (allocation_id, value["source_id"], value["source_sha256"],
-                     value["source_family_id"], desired, value["behavior_category"],
-                     value["reviewer"].strip(), value["reason"].strip(), calculated, _now()),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise ValueError("A source already has a different immutable dataset allocation") from exc
-            imported += cursor.rowcount
-    database.commit()
+            reason = "invalid JSON"
+        elif isinstance(exc, sqlite3.Error):
+            reason = "SQLite error during COMMIT" if committing else "SQLite database error"
+        elif isinstance(exc, UnicodeError):
+            reason = "invalid Unicode"
+        elif isinstance(exc, ValueError):
+            reason = str(exc)
+        else:
+            raise  # In particular, propagate interruption after rollback.
+
+        location = f" physical line {line_number}:" if line_number is not None else ""
+        # A COMMIT error with no active transaction does not establish non-commit.
+        outcome = ". Nothing was imported" if not committing or active else ""
+        raise ValueError(f"{command}:{location} {reason}{outcome}") from exc
     return imported
+
+
+def _allocation_bindings(database: sqlite3.Connection, value, check_split) -> tuple[str, ...]:
+    if not isinstance(value, dict) or set(value) != DATASET_ALLOCATION_FIELDS:
+        raise ValueError("Dataset allocation fields do not match the frozen contract")
+    if value["contract_version"] != "sovereign.workbench.dataset-allocation.v1":
+        raise ValueError("Unsupported dataset allocation contract")
+    for field in ("source_id", "source_sha256", "source_family_id", "allocation",
+                  "behavior_category", "reviewer", "reason", "allocation_sha256"):
+        if not isinstance(value[field], str) or not value[field].strip():
+            raise ValueError(f"Dataset allocation {field} must be non-empty text")
+    if value["allocation"] not in DATASET_ALLOCATIONS:
+        raise ValueError("Dataset allocation has an invalid controlled value")
+    if value["behavior_category"] not in BEHAVIOR_CATEGORIES:
+        raise ValueError("Dataset allocation behavior category is invalid")
+    source = database.execute(
+        "SELECT source_sha256 FROM review_sources WHERE source_id=?", (value["source_id"],)
+    ).fetchone()
+    if not source or source[0] != value["source_sha256"]:
+        raise ValueError("Dataset allocation source identity mismatch")
+    latest = database.execute(
+        "SELECT decision,privacy_status,canonical_status FROM archive_review_decisions "
+        "WHERE source_id=? ORDER BY decided_at DESC,decision_id DESC LIMIT 1",
+        (value["source_id"],),
+    ).fetchone()
+    if not latest:
+        raise ValueError("Dataset allocation requires a human review decision")
+    if value["allocation"] in {"TRAIN_ELIGIBLE", "HELD_OUT_LOCKED"}:
+        if latest[1] != "Reviewed":
+            raise ValueError("Training and held-out allocations require a privacy-reviewed source")
+    check_split(value["source_id"], value["allocation"])
+    family_splits = database.execute(
+        "SELECT DISTINCT allocation FROM archive_dataset_allocations WHERE source_family_id=? "
+        "AND allocation IN ('TRAIN_ELIGIBLE','HELD_OUT_LOCKED')",
+        (value["source_family_id"],),
+    ).fetchall()
+    desired = value["allocation"]
+    if family_splits and desired in {"TRAIN_ELIGIBLE", "HELD_OUT_LOCKED"}:
+        if any(row[0] != desired for row in family_splits):
+            raise ValueError("A source family cannot cross the train and held-out boundary")
+    hash_input = {key: value[key] for key in sorted(DATASET_ALLOCATION_FIELDS - {"allocation_sha256"})}
+    canonical = json.dumps(hash_input, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"))
+    calculated = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if value["allocation_sha256"] != calculated:
+        raise ValueError("Dataset allocation hash is invalid")
+    allocation_id = f"DA-{calculated[:24]}"
+    return (allocation_id, value["source_id"], value["source_sha256"],
+            value["source_family_id"], desired, value["behavior_category"],
+            value["reviewer"].strip(), value["reason"].strip(), calculated, _now())
 
 
 def export_staging_manifest(database: sqlite3.Connection, output: Path) -> dict[str, object]:
