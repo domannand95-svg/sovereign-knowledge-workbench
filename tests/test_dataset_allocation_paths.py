@@ -1,6 +1,7 @@
 """Appendix A A7. Exercise allocation paths from a non-root working directory."""
 import json
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -16,6 +17,7 @@ from test_dataset_allocation_file_size import COMMAND, PROBE, reviewed, snapshot
 
 # A writerless FIFO must never hold up pytest. Bound every child, including the API.
 TIMEOUT = 20
+PRIVATE_CWD = "a7-private-cwd-49d2"
 VALID = ["r", "./r", "../r", "folder/../r", "../here/folder/../../here/r", "with space/ré"]
 DIR_LINKS = ["leaf", "parent", "before", "above"]
 REFUSED = ["missing/../r", "plain/../r", "directory"]
@@ -61,7 +63,8 @@ def make_link(kind, link, target):
 def refused(request, reviewed, tmp_path_factory):
     seed, items = reviewed
     root = tmp_path_factory.mktemp("paths")
-    here, other = root / "here", root / "other"
+    name = PRIVATE_CWD if request.param == "missing/../r" else "here"
+    here, other = root / name, root / "other"
     here.mkdir()
     real = other / "real"
     (real / "inner").mkdir(parents=True)
@@ -159,6 +162,23 @@ def test_cli_refusal(refused, reviewed, tmp_path, mode, existing):
     assert "regular file" in error and "link" in error and "8 MiB" in error
     assert "Traceback" not in error
     assert all(value not in error for value in items[0].values())
+    if given == os.path.join("missing", "..", "r"):
+        text = error.casefold()
+        cwd = str(here.absolute())
+        spellings = (cwd, here.as_posix(), repr(cwd)[1:-1], json.dumps(cwd)[1:-1])
+        # The component named "missing" cannot by itself explain the refusal.
+        folder = r"\b(?:folder|directory)\b"
+        explained = re.search(
+            rf"(?:missing|no such)\s+{folder}|"
+            rf"{folder}[^.:]*\s(?:is missing|not found|does not exist|doesn't exist|cannot be found)\b",
+            text,
+        )
+        checks = {
+            "missing folder explained": explained is not None,
+            "working-directory marker hidden": PRIVATE_CWD.casefold() not in text,
+            "absolute and escaped paths hidden": all(path.casefold() not in text for path in spellings),
+        }
+        assert all(checks.values()), checks
 
 
 API_PROBE = """
