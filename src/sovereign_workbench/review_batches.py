@@ -1685,6 +1685,7 @@ def research_returns_are_stored(state_db: Path, batch: list[tuple[tuple[str, ...
 
 
 DATASET_ALLOCATION_FILE_BYTES = 8 * MIB
+DATASET_ALLOCATION_LINE_BYTES = 64 * 1024
 DATASET_ALLOCATION_FIELDS = {
     "contract_version", "source_id", "source_sha256", "source_family_id", "allocation",
     "behavior_category", "reviewer", "reason", "allocation_sha256",
@@ -1708,7 +1709,17 @@ def _trusted_splits(database):
 
 
 def read_dataset_allocations(path: Path) -> bytes:
-    return read_import(path, DATASET_ALLOCATION_FILE_BYTES, "archive-dataset-allocate")
+    data = read_import(path, DATASET_ALLOCATION_FILE_BYTES, "archive-dataset-allocate")
+    # End offsets include the original terminator. EOF also checks a final partial line.
+    start = 0
+    for number, boundary in enumerate(re.finditer(rb"\r\n?|\n|\Z", data), start=1):
+        if boundary.end() - start > DATASET_ALLOCATION_LINE_BYTES:
+            raise ValueError(
+                f"archive-dataset-allocate: physical line {number} exceeds the "
+                f"{DATASET_ALLOCATION_LINE_BYTES // 1024} KiB line limit"
+            )
+        start = boundary.end()
+    return data
 
 
 def import_dataset_allocations(database: sqlite3.Connection, input_path: Path) -> int:
