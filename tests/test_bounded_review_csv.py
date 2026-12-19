@@ -238,6 +238,21 @@ def test_final_record_at_the_limit_without_a_newline_is_accepted(archive, tmp_pa
 
 
 @pytest.mark.parametrize("character", ["x", TREE], ids=["ascii", "four-byte"])
+def test_field_one_character_below_limit_is_accepted(archive, tmp_path, character):
+    db, sources = archive
+    note = character * 131_071
+    assert len(note) == FIELD_LIMIT - 1
+    row = make_row(sources[0], review_note=note)
+    path = tmp_path / "r.csv"
+    path.write_bytes(encode([row]))
+    raw = path.read_bytes()
+    assert raw.count(b"," + note.encode("utf-8") + b",") == 1
+    assert len(raw) < RECORD_LIMIT < FILE_LIMIT and stored_size(row) < STORED_LIMIT
+    assert direct(db, path) == 1
+    assert stored_note(db, sources[0]) == note
+
+
+@pytest.mark.parametrize("character", ["x", TREE], ids=["ascii", "four-byte"])
 def test_field_at_the_character_limit_is_accepted(archive, tmp_path, character):
     db, sources = archive
     path = tmp_path / "r.csv"

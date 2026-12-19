@@ -408,6 +408,37 @@ def test_an_audit_reached_through_a_link_is_refused(shape, command, tmp_path, ou
     assert tree(out) == NEIGHBOUR
 
 
+@each_command
+def test_audit_file_symlink_is_refused(command, tmp_path, out, capsys, monkeypatch):
+    audit = seal(make_audit())
+    target = write_audit(tmp_path, audit)
+    control = destination_in(tmp_path, command)
+    assert_accepted(run(command, target, control, capsys, sha_of(audit)))
+    assert control.exists()
+
+    link = tmp_path / "linked.json"
+    try:
+        link.symlink_to(target, target_is_directory=False)
+    except OSError as error:
+        if WINDOWS and getattr(error, "winerror", None) == 1314:
+            pytest.skip("Windows file symlink privilege unavailable (1314)")
+        raise
+    assert link.is_symlink() and link.is_file() and link.samefile(target)
+
+    def unexpected_scan(*args, **kwargs):
+        pytest.fail("linked input reached the JSON scanner")
+
+    monkeypatch.setattr("sovereign_workbench.section_dataset.scan_json", unexpected_scan)
+    args = arguments(command, link, destination_in(out, command), sha_of(audit))
+    capsys.readouterr()
+    assert main(args) == 3
+    captured = capsys.readouterr()
+    assert captured.out == "" and len(captured.err.splitlines()) == 1
+    assert captured.err.startswith("workbench failed closed: ") and args[0] in captured.err
+    assert "link" in captured.err.lower() and "Traceback" not in captured.err
+    assert tree(out) == NEIGHBOUR
+
+
 def child(code, *args, limit=None, timeout=60):
     """Run code in a new process that loads this checkout and this file."""
     environment = dict(os.environ, PYTHONPATH=os.pathsep.join(
