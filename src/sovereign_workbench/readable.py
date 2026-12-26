@@ -60,37 +60,46 @@ def render_status(value: dict) -> str:
 
 
 def render_search(value: dict) -> str:
+    # Escape only display data. Literal backslashes stay literal, so use JSON for round trips.
+    escapes = {n: f"\\x{n:02x}" for n in (*range(32), *range(127, 160))}
+    escapes.update({9: r"\t", 10: r"\n", 13: r"\r"})
+
+    def display(data: object) -> str:
+        return str(data).translate(escapes)
+
     results = value["results"]
-    lines = [f"Search \"{value['query']}\": {value['matching_sources']} matching "
+    lines = [f"Search \"{display(value['query'])}\": {display(value['matching_sources'])} matching "
              f"file{'' if value['matching_sources'] == 1 else 's'}"
              + (f" (showing {len(results)}; use --limit for more)" if value.get("truncated") else "")]
     for hit in results:
         decision = (hit.get("latest_decision") or {}).get("decision")
+        status = STATUS_MESSAGES.get(hit["verification"], hit["verification"])
         lines.append("")
-        lines.append(f"  {hit['relative_path']}  [{STATUS_MESSAGES.get(hit['verification'], hit['verification'])}]"
-                     + (f"  decision: {decision}" if decision else "  no decision yet"))
+        lines.append(f"  {display(hit['relative_path'])}  [{display(status)}]"
+                     + (f"  decision: {display(decision)}" if decision else "  no decision yet"))
         for match in hit["content_matches"]:
-            lines.append(f"      line {match['line']}: {match['text']}")
+            lines.append(f"      line {display(match['line'])}: {display(match['text'])}")
         if hit.get("content_matches_capped"):
             lines.append("      … more matching lines in this file")
         if hit["metadata_match_labels"]:
-            lines.append("      also matched: " + ", ".join(hit["metadata_match_labels"]))
+            lines.append("      also matched: " + ", ".join(map(display, hit["metadata_match_labels"])))
         if hit.get("identical_at_import"):
             lines.append("      identical copy at import: "
-                         + ", ".join(other["relative_path"] for other in hit["identical_at_import"]))
+                         + ", ".join(display(other["relative_path"]) for other in hit["identical_at_import"]))
 
     unverified = value.get("unverified_sources") or []
     if unverified:
         lines += ["", f"Not searched because they changed or are missing since import ({len(unverified)}):"]
         for item in unverified:
-            line = f"  {item['relative_path']}: {STATUS_MESSAGES.get(item['status'], item['status'])}"
+            status = STATUS_MESSAGES.get(item["status"], item["status"])
+            line = f"  {display(item['relative_path'])}: {display(status)}"
             if item.get("same_content_at"):
-                line += ("; the same content is now at " + ", ".join(item["same_content_at"])
+                line += ("; the same content is now at " + ", ".join(map(display, item["same_content_at"]))
                          + " (possibly this file renamed or moved, or an identical copy; "
                          "kept as separate records)")
             lines.append(line)
     textless = value.get("not_searchable_sources") or []
     if textless:
         lines += ["", f"Unchanged but with no readable text ({len(textless)}):"]
-        lines += [f"  {item['relative_path']}" for item in textless]
+        lines += [f"  {display(item['relative_path'])}" for item in textless]
     return "\n".join(lines) + "\n"

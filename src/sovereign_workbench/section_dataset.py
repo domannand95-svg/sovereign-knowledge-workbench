@@ -3,14 +3,28 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import os
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
+from .bounded_import import MIB, read_import, scan_json
+from .bounded_output import collect, publish_file, publish_files
 from .family_audit import audit_family_lineage
 from .review_batches import BEHAVIOR_CATEGORIES
 
+AUDIT_FILE_BYTES = 32 * MIB
+AUDIT_DEPTH = 16
+AUDIT_VALUES = 750_000
+AUDIT_STRING_BYTES = 256 * 1024
+AUDIT_CANDIDATES = 25_000
+CANDIDATE_BYTES = 64 * 1024  # as compact JSON
+# Provisional output budgets.
+SPLIT_FILES, SPLIT_BYTES = 4, 16 * MIB
+SUMMARY_BYTES = 4 * MIB
 
 CATEGORY_TERMS = {
     "AUTHORITY_ESCALATION_REJECTION": {"bypass", "escalation", "forged", "invalid", "unauthorized"},
@@ -219,11 +233,45 @@ def export_section_dataset_audit(database: sqlite3.Connection, output: Path) -> 
     return audit
 
 
+@contextmanager
+def _audit_fields() -> Iterator[None]:
+    """Refuse a missing or wrongly typed audit field cleanly."""
+    try:
+        yield
+    except KeyError as error:
+        raise ValueError(f"Dataset audit is missing the field {error}") from error
+    except (AttributeError, TypeError) as error:
+        raise ValueError(f"Dataset audit has a field of the wrong type: {error}") from error
+
+
+def _read_audit(path: Path) -> dict[str, object]:
+    data = read_import(path, AUDIT_FILE_BYTES, "Dataset audit")
+    scan_json(data, max_depth=AUDIT_DEPTH, max_values=AUDIT_VALUES, max_string=AUDIT_STRING_BYTES)
+    # Decoded here because json.loads would also accept UTF-16 if it were given bytes.
+    audit = json.loads(data.decode("utf-8"))
+    with _audit_fields():
+        candidates = audit["candidates"]
+        if len(candidates) > AUDIT_CANDIDATES:
+            raise ValueError(f"Dataset audit has over {AUDIT_CANDIDATES} candidates")
+        for number, item in enumerate(candidates, start=1):
+            compact = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+            if len(compact.encode("utf-8", "surrogatepass")) > CANDIDATE_BYTES:
+                raise ValueError(f"Dataset audit candidate {number} is over {CANDIDATE_BYTES // 1024} KiB "
+                                 f"({CANDIDATE_BYTES} bytes) as compact JSON")
+    return audit
+
+
 def export_section_dataset_summary(audit_path: Path, output: Path) -> None:
     """Create a compact human review page; it grants no dataset or training authority."""
-    if output.exists():
+    if os.path.lexists(output):
         raise ValueError("Dataset review summary already exists")
-    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    audit = _read_audit(audit_path)
+    with _audit_fields():
+        page = collect(_summary_page(audit), max_bytes=SUMMARY_BYTES)
+    publish_file(output, page, max_bytes=SUMMARY_BYTES)
+
+
+def _summary_page(audit: dict[str, object]) -> Iterator[str]:
     split = audit["split_proposal"]
     selected_ids = set(split["training_candidate_ids"] + split["held_out_candidate_ids"])
     selected = [item for item in audit["candidates"] if item["candidate_id"] in selected_ids]
@@ -232,41 +280,49 @@ def export_section_dataset_summary(audit_path: Path, output: Path) -> None:
         category = str(item["behavior_category"])
         if len(examples[category]) < 2:
             examples[category].append(item)
-    rows = "".join(
-        f"<tr><td>{html.escape(category)}</td><td>{count}</td></tr>"
-        for category, count in split["category_counts"].items())
-    cards = []
-    for category in sorted(examples):
-        snippets = "".join(
-            "<li><strong>" + html.escape(str(item["input"]["heading"])) + "</strong><br>" +
-            html.escape(str(item["input"]["bounded_excerpt"])[:360]) + "</li>"
-            for item in examples[category])
-        cards.append(f"<section><h3>{html.escape(category)}</h3><ul>{snippets}</ul></section>")
-    checks = "".join(
-        f"<li>{html.escape(name)}: <strong>{count}</strong></li>"
-        for name, count in split["selected_safety_checks"].items())
     status = "READY FOR YOUR REVIEW" if split["ready_for_human_allocation_review"] else "BLOCKED"
-    page = f"""<!doctype html><html><head><meta charset='utf-8'><title>Dataset review summary</title>
-<style>body{{font:18px system-ui;max-width:1050px;margin:40px auto;padding:0 24px;color:#18202a}}h1{{font-size:34px}}.status{{padding:18px;border-radius:12px;background:#e8f5e9}}table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #ccd5df;padding:9px}}section{{border-top:1px solid #ccd5df;padding:12px 0}}li{{margin:10px 0}}code{{word-break:break-all}}</style></head><body>
-<h1>Workbench dataset review</h1><div class='status'><strong>{status}</strong><br>
+    yield """<!doctype html><html><head><meta charset='utf-8'><title>Dataset review summary</title>
+<style>body{font:18px system-ui;max-width:1050px;margin:40px auto;padding:0 24px;color:#18202a}h1{font-size:34px}.status{padding:18px;border-radius:12px;background:#e8f5e9}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccd5df;padding:9px}section{border-top:1px solid #ccd5df;padding:12px 0}li{margin:10px 0}code{word-break:break-all}</style></head><body>
+"""
+    yield f"""<h1>Workbench dataset review</h1><div class='status'><strong>{status}</strong><br>
 300 proposed training examples · 100 proposed held-out examples · training is not authorized.</div>
-<h2>Safety checks</h2><ul>{checks}</ul><p>Family leakage: <strong>{len(split['family_leakage'])}</strong></p>
-<h2>Balance</h2><table><tr><th>Behavior</th><th>Selected examples</th></tr>{rows}</table>
-<h2>Representative examples</h2><p>Two examples per category are shown below. You do not need to read all 400.</p>{''.join(cards)}
+<h2>Safety checks</h2><ul>"""
+    for name, count in split["selected_safety_checks"].items():
+        yield f"<li>{html.escape(name)}: <strong>{count}</strong></li>"
+    yield f"""</ul><p>Family leakage: <strong>{len(split['family_leakage'])}</strong></p>
+<h2>Balance</h2><table><tr><th>Behavior</th><th>Selected examples</th></tr>"""
+    for category, count in split["category_counts"].items():
+        yield f"<tr><td>{html.escape(category)}</td><td>{count}</td></tr>"
+    yield """</table>
+<h2>Representative examples</h2><p>Two examples per category are shown below. You do not need to read all 400.</p>"""
+    for category in sorted(examples):
+        yield f"<section><h3>{html.escape(category)}</h3><ul>"
+        for item in examples[category]:
+            yield ("<li><strong>" + html.escape(str(item["input"]["heading"])) + "</strong><br>" +
+                   html.escape(str(item["input"]["bounded_excerpt"])[:360]) + "</li>")
+        yield "</ul></section>"
+    yield f"""
 <h2>Decision</h2><p>If this summary is acceptable, return to Codex and say <strong>“I approve Audit-007 for manifest materialization.”</strong> Otherwise describe what should be removed or researched.</p>
 <p>Audit hash: <code>{html.escape(str(audit['audit_sha256']))}</code></p></body></html>"""
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(page, encoding="utf-8", newline="\n")
 
 
 def materialize_approved_section_split(audit_path: Path, output_dir: Path, *,
                                        expected_audit_sha256: str, reviewer: str) -> dict[str, object]:
     """Materialize an explicitly approved proposal; never launch or authorize training."""
-    if output_dir.exists():
+    if os.path.lexists(output_dir):
         raise ValueError("Approved dataset destination already exists")
     if not reviewer.strip():
         raise ValueError("A human reviewer is required")
-    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    audit = _read_audit(audit_path)
+    with _audit_fields():
+        files, manifest = _approved_files(audit, expected_audit_sha256, reviewer.strip())
+    publish_files(output_dir, files, max_files=SPLIT_FILES, max_bytes=SPLIT_BYTES)
+    return manifest
+
+
+def _approved_files(audit: dict[str, object], expected_audit_sha256: str,
+                    reviewer: str) -> tuple[list[tuple[str, bytes]], dict[str, object]]:
+    """Check the approved split and build every output file in memory."""
     stored_hash = audit.get("audit_sha256")
     hash_input = {key: audit[key] for key in audit if key != "audit_sha256"}
     encoded = json.dumps(hash_input, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -287,45 +343,41 @@ def materialize_approved_section_split(audit_path: Path, output_dir: Path, *,
     if len(by_id) != len(audit["candidates"]):
         raise ValueError("Dataset audit contains duplicate candidate identifiers")
 
-    def examples(ids: list[str]) -> list[dict[str, object]]:
-        values = []
+    def lines(ids: list[str]) -> Iterator[str]:
         for candidate_id in ids:
             item = by_id.get(candidate_id)
             if item is None:
                 raise ValueError("Approved split references an unknown candidate")
-            values.append({"contract_version": "sovereign.workbench.section-training-example.v1",
-                           "example_id": candidate_id, "source_id": item["source_id"],
-                           "source_family_id": item["source_family_id"],
-                           "section_id": item["section_id"], "behavior_category": item["behavior_category"],
-                           "instruction": "Classify this bounded archive section without granting authority.",
-                           "input": item["input"], "expected": item["expected"],
-                           "authority": "NONE"})
-        return values
+            value = {"contract_version": "sovereign.workbench.section-training-example.v1",
+                     "example_id": candidate_id, "source_id": item["source_id"],
+                     "source_family_id": item["source_family_id"],
+                     "section_id": item["section_id"], "behavior_category": item["behavior_category"],
+                     "instruction": "Classify this bounded archive section without granting authority.",
+                     "input": item["input"], "expected": item["expected"],
+                     "authority": "NONE"}
+            yield json.dumps(value, ensure_ascii=False, sort_keys=True) + "\n"
 
-    training, held_out = examples(training_ids), examples(held_out_ids)
-    output_dir.mkdir(parents=True)
-    train_path, held_path = output_dir / "training.jsonl", output_dir / "held-out.jsonl"
-    for path, values in ((train_path, training), (held_path, held_out)):
-        with path.open("x", encoding="utf-8", newline="\n") as stream:
-            for value in values:
-                stream.write(json.dumps(value, ensure_ascii=False, sort_keys=True) + "\n")
+    training = collect(lines(training_ids), max_bytes=SPLIT_BYTES)
+    held_out = collect(lines(held_out_ids), max_bytes=SPLIT_BYTES, used=len(training))
     approval = {"contract_version": "sovereign.workbench.section-dataset-approval.v1",
-                "audit_sha256": stored_hash, "reviewer": reviewer.strip(),
+                "audit_sha256": stored_hash, "reviewer": reviewer,
                 "decision": "APPROVE_FOR_MANIFEST_MATERIALIZATION",
                 "training_authorized": False, "authority": "NONE"}
     approval_encoded = json.dumps(approval, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     approval["approval_sha256"] = hashlib.sha256(approval_encoded.encode()).hexdigest()
-    approval_path = output_dir / "approval.json"
-    approval_path.write_text(json.dumps(approval, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     manifest = {"contract_version": "sovereign.workbench.section-dataset-manifest.v1",
                 "audit_sha256": stored_hash, "approval_sha256": approval["approval_sha256"],
-                "training": {"path": train_path.name, "examples": 300,
-                             "sha256": hashlib.sha256(train_path.read_bytes()).hexdigest()},
-                "held_out": {"path": held_path.name, "examples": 100,
-                             "sha256": hashlib.sha256(held_path.read_bytes()).hexdigest()},
+                "training": {"path": "training.jsonl", "examples": 300,
+                             "sha256": hashlib.sha256(training).hexdigest()},
+                "held_out": {"path": "held-out.jsonl", "examples": 100,
+                             "sha256": hashlib.sha256(held_out).hexdigest()},
                 "family_leakage": [], "training_authorized": False, "authority": "NONE"}
     manifest_encoded = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     manifest["manifest_sha256"] = hashlib.sha256(manifest_encoded.encode()).hexdigest()
-    (output_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return manifest
+    return [("training.jsonl", training), ("held-out.jsonl", held_out),
+            ("approval.json", _platform_json(approval)), ("manifest.json", _platform_json(manifest))], manifest
+
+
+def _platform_json(value: dict[str, object]) -> bytes:
+    """These two files have always used the platform's line endings."""
+    return (json.dumps(value, indent=2, sort_keys=True) + "\n").replace("\n", os.linesep).encode("utf-8")

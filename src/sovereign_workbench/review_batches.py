@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+from .private_paths import connect_state
+
 import hashlib
+import io
 import json
+import re
 import sqlite3
 import csv
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from .analysis import NOT_STORED_SUMMARY, stored_summary
+from .bounded_import import MIB, RecordLines, RecordTooLarge, read_import, scan_json
 from .model import FileRecord
+from . import signed_imports
+from .signed_imports import SignedFile
 
 
 SCHEMA = """
@@ -460,11 +469,11 @@ SUMMARY_SQL = ("CASE WHEN COALESCE(c.model_summary,'')='' THEN '' "
 
 
 def connect(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    database = sqlite3.connect(path)
+    database = connect_state(path)
     database.execute("PRAGMA foreign_keys=ON")
     database.execute("PRAGMA journal_mode=WAL")
     database.executescript(SCHEMA)
+    database.executescript(signed_imports.SCHEMA)
     return database
 
 
@@ -944,6 +953,15 @@ def _review_rows(database: sqlite3.Connection, batch_id: str) -> list[tuple[obje
             for row in rows]
 
 
+def _spreadsheet_cell(value):
+    if isinstance(value, str):
+        stripped = value.lstrip()
+        leading = value[:len(value) - len(stripped)]
+        if "\t" in leading or "\r" in leading or stripped.startswith(("=", "+", "-", "@")):
+            return "'" + value
+    return value
+
+
 def export_review_csv(database: sqlite3.Connection, batch_id: str, output: Path) -> Path:
     if output.exists():
         raise ValueError("Review export already exists; prior exports are never overwritten")
@@ -970,8 +988,16 @@ def export_review_csv(database: sqlite3.Connection, batch_id: str, output: Path)
                           "topic": "Needs review", "maturity": "Needs review",
                           "authority": "Needs review", "confidence": "UNKNOWN",
                           "privacy_status": "Needs review", "canonical_status": "UNRESOLVED"})
-            writer.writerow(value)
+            writer.writerow({key: _spreadsheet_cell(item) for key, item in value.items()})
     return output
+
+
+def _write_review_cell(sheet, row, column, value, style):
+    if isinstance(value, str) and value:
+        sheet.write_string(row, column, value, style)
+    else:
+        # Keep editable blanks empty and numeric values numeric.
+        sheet.write(row, column, value, style)
 
 
 def export_review_xlsx(database: sqlite3.Connection, batch_id: str, output: Path) -> Path:
@@ -985,7 +1011,7 @@ def export_review_xlsx(database: sqlite3.Connection, batch_id: str, output: Path
     if not rows:
         raise ValueError("Unknown or empty review batch")
     output.parent.mkdir(parents=True, exist_ok=True)
-    workbook = xlsxwriter.Workbook(str(output), {"constant_memory": True})
+    workbook = xlsxwriter.Workbook(str(output), {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False})
     try:
         sheet = workbook.add_worksheet("Review Ledger")
         header = workbook.add_format({"bold": True, "font_color": "white", "bg_color": "#17365D",
@@ -1008,7 +1034,8 @@ def export_review_xlsx(database: sqlite3.Connection, batch_id: str, output: Path
                 "classification_confidence": classification_confidence,
                 "review_route": review_route, "route_reasons": route_reasons,
                 "relationship_candidates": relationship_candidates})
-            for column, name in enumerate(REVIEW_COLUMNS): sheet.write(row_number, column, value[name], wrap)
+            for column, name in enumerate(REVIEW_COLUMNS):
+                _write_review_cell(sheet, row_number, column, value[name], wrap)
         sheet.set_column(0, 1, 18); sheet.set_column(2, 2, 52); sheet.set_column(3, 4, 18)
         sheet.set_column(5, len(REVIEW_COLUMNS)-1, 20)
         last_row = len(rows)
@@ -1036,7 +1063,7 @@ def export_review_xlsx(database: sqlite3.Connection, batch_id: str, output: Path
             values = (path, summary, topic, maturity, classification_confidence, review_route,
                       route_reasons, relationship_candidates, selection_basis, "", "", "")
             for column, value in enumerate(values):
-                queue_sheet.write(row_number, column, value, wrap)
+                _write_review_cell(queue_sheet, row_number, column, value, wrap)
         queue_sheet.autofilter(0, 0, len(queue_rows), len(queue_columns) - 1)
         queue_sheet.set_column(0, 0, 46); queue_sheet.set_column(1, 1, 58)
         queue_sheet.set_column(2, 3, 24); queue_sheet.set_column(4, 4, 14)
@@ -1204,6 +1231,15 @@ def relationship_counts(database: sqlite3.Connection) -> dict[str, int]:
     return result
 
 
+# Provisional limits for one review CSV. A single field is also limited by Python's CSV
+# parser, to 131,072 characters.
+REVIEW_CSV_FILE_BYTES = 8 * MIB
+REVIEW_CSV_RECORD_BYTES = MIB
+REVIEW_CSV_ROWS = 5_000
+REVIEW_CSV_STORED_BYTES = 7 * MIB  # the values written, not the growth of the database files
+REVIEW_CSV_PROBLEMS = 100
+SHOWN_CHARACTERS = 300
+
 CONFIDENCES = ("HIGH", "MEDIUM", "LOW", "UNKNOWN")
 _CONTROLLED_FIELDS = (("decision", DECISIONS), ("topic", TOPICS), ("maturity", MATURITIES),
                       ("authority", AUTHORITIES), ("confidence", set(CONFIDENCES)))
@@ -1216,7 +1252,7 @@ def review_row_problems(row: dict[str, str]) -> list[str]:
         if row.get(field, "") not in allowed:
             hint = (" (use NEEDS_RESEARCH, the stored name of the screen's NEEDS RESEARCH choice)"
                     if field == "decision" and row.get(field, "").strip().upper() == "RESEARCH" else "")
-            problems.append(f"{field} {row.get(field, '')!r} is not one of: "
+            problems.append(f"{field} {_shorten(row.get(field, ''))!r} is not one of: "
                             + ", ".join(sorted(allowed)) + hint)
     if not row.get("reviewer", "").strip():
         problems.append("reviewer is required")
@@ -1227,59 +1263,197 @@ def review_row_problems(row: dict[str, str]) -> list[str]:
     return problems
 
 
-def import_review_csv(database: sqlite3.Connection, path: Path) -> int:
-    """Import all decided rows, or none. Every problem in the file is reported together."""
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        reader = csv.DictReader(stream)
-        columns = tuple(reader.fieldnames or ())
-        if columns != REVIEW_COLUMNS:
-            missing = [name for name in REVIEW_COLUMNS if name not in columns]
-            extra = [name for name in columns if name not in REVIEW_COLUMNS]
-            detail = []
-            if missing:
-                detail.append("missing: " + ", ".join(missing))
-            if extra:
-                detail.append("unexpected: " + ", ".join(extra))
-            if not detail:
-                detail.append("columns are out of order")
-            raise ValueError("Review CSV columns do not match the frozen contract ("
-                             + "; ".join(detail) + ")")
-        rows = list(reader)
-    problems = []
+def _shorten(value: str) -> str:
+    if len(value) <= SHOWN_CHARACTERS:
+        return value
+    return f"{value[:SHOWN_CHARACTERS]}... ({len(value)} characters)"
+
+
+def _check_review_columns(columns: tuple[str, ...]) -> None:
+    if columns == REVIEW_COLUMNS:
+        return
+    missing = [name for name in REVIEW_COLUMNS if name not in columns]
+    extra = [name for name in columns if name not in REVIEW_COLUMNS]
+    detail = []
+    if missing:
+        detail.append("missing: " + ", ".join(missing))
+    if extra:
+        shown = [_shorten(name) for name in extra[:len(REVIEW_COLUMNS)]]
+        if len(extra) > len(shown):
+            shown.append(f"and {len(extra) - len(shown)} more")
+        detail.append("unexpected: " + ", ".join(shown))
+    if not detail:
+        detail.append("columns are out of order")
+    if len(columns) > len(REVIEW_COLUMNS):
+        detail.append(f"row 1 has {len(columns)} fields, over the limit of {len(REVIEW_COLUMNS)} fields")
+    raise ValueError("Review CSV columns do not match the frozen contract (" + "; ".join(detail) + ")")
+
+
+def read_review_csv(path: Path) -> list[dict[str, str | None]]:
+    """Read and parse a review CSV within its limits, without needing a database.
+
+    Rows are numbered as records, with the header as row 1. Blank lines between records are
+    skipped and not counted. A row with too few fields gets None for the missing ones and is
+    reported with the other problems by import_review_rows.
+    """
+    return parse_review_csv(read_review_csv_bytes(path))
+
+
+def read_review_csv_bytes(path: Path) -> bytes:
+    return read_import(path, REVIEW_CSV_FILE_BYTES, "Review CSV")
+
+
+def parse_review_csv(data: bytes) -> list[dict[str, str | None]]:
+    """Parse the bytes of a review CSV; see read_review_csv."""
+    lines = RecordLines(data, REVIEW_CSV_RECORD_BYTES)
+    reader = csv.reader(lines)
+    rows: list[dict[str, str | None]] = []
+    number = 1
+    try:
+        _check_review_columns(tuple(next(reader, ())))
+        while True:
+            number = len(rows) + 2
+            lines.used = 0
+            fields = next(reader, None)
+            if fields is None:
+                return rows
+            if not fields:
+                continue
+            if len(rows) == REVIEW_CSV_ROWS:
+                raise ValueError(f"Review CSV has more than {REVIEW_CSV_ROWS} rows; nothing was imported")
+            if len(fields) > len(REVIEW_COLUMNS):
+                raise ValueError(f"Review CSV row {number} has {len(fields)} fields; the limit is "
+                                 f"{len(REVIEW_COLUMNS)} fields. Nothing was imported")
+            fields += [None] * (len(REVIEW_COLUMNS) - len(fields))
+            rows.append(dict(zip(REVIEW_COLUMNS, fields, strict=True)))
+    except UnicodeDecodeError as error:
+        # Text is decoded in blocks, so the parser's position does not name the row.
+        raise ValueError("Review CSV is not valid UTF-8 text; nothing was imported") from error
+    except RecordTooLarge as error:
+        raise ValueError(f"Review CSV row {number}: {error}; nothing was imported") from error
+    except csv.Error as error:
+        raise ValueError(f"Review CSV row {number} could not be parsed: {error}; nothing was imported") from error
+
+
+@contextmanager
+def _database_row(line: int):
+    """Note the row on a database error, keeping the error's type and SQLite code."""
+    try:
+        yield
+    except sqlite3.Error as error:
+        error.add_note(f"row {line}")
+        raise
+
+
+def import_review_csv(database: sqlite3.Connection, path: Path, signature: Path | None = None) -> int:
+    """Import all decided rows, or none. Problems in the file are reported together."""
+    data = read_review_csv_bytes(path)
+    signed = signed_imports.read_envelope(signature, data) if signature else None
+    return import_review_rows(database, parse_review_csv(data), signed)
+
+
+def review_subject(rows: list[dict[str, str | None]]) -> str:
+    """The frozen subject a reviewer signs: every source of the batches as the file lists them."""
+    return signed_imports.batches_subject({
+        (row["batch_id"] or "", row["source_id"] or "", row["source_path"] or "", row["source_sha256"] or "")
+        for row in rows})
+
+
+def _verify_review_signature(database: sqlite3.Connection, rows: list[dict[str, str | None]],
+                             signed: SignedFile | None) -> str | None:
+    batches = {row["batch_id"] for row in rows}
+    # The path is compared as the export wrote it.
+    members = {(member[0], member[1], _spreadsheet_cell(member[2]), member[3])
+               for batch in batches for member in database.execute(
+        "SELECT i.batch_id,i.source_id,s.relative_path,s.source_sha256 FROM review_batch_items i "
+        "JOIN review_sources s ON s.source_id=i.source_id WHERE i.batch_id=?", (batch,))}
+    reviewers = {row["reviewer"].strip() for row in rows if row["decision"].strip()}
+    return signed_imports.verify(database, signed, purpose=signed_imports.REVIEW, reviewers=reviewers,
+                                 subject=signed_imports.batches_subject(members))
+
+
+def import_review_rows(database: sqlite3.Connection, rows: list[dict[str, str | None]],
+                       signed: SignedFile | None = None) -> int:
+    """Import rows from parse_review_csv in one transaction of its own, or import nothing.
+
+    ``signed`` is required once the database has enrolled a reviewer. It must cover the bytes
+    the rows were parsed from.
+    """
+    if database.in_transaction:
+        raise RuntimeError("Review CSV import refused: the connection is already in a transaction")
+    problems: list[str] = []
+    total = 0
+
+    def report(problem: str) -> None:
+        nonlocal total
+        total += 1
+        if len(problems) < REVIEW_CSV_PROBLEMS:
+            problems.append(problem)
+
     seen: dict[str, int] = {}
     for line, row in enumerate(rows, start=2):
-        source_id = row.get("source_id") or ""
-        if (row.get("decision") or "").strip():
+        source_id = row["source_id"] or ""
+        source = _shorten(row["source_path"] or source_id)
+        if (row["decision"] or "").strip():
             if source_id in seen:
-                problems.append(f"row {line}: source {row.get('source_path') or source_id} already "
-                                f"has a decision on row {seen[source_id]}; one decision per source per import")
+                report(f"row {line}: source {source} already "
+                       f"has a decision on row {seen[source_id]}; one decision per source per import")
             seen.setdefault(source_id, line)
-        label = f"row {line} ({row.get('source_path') or row.get('source_id') or 'unknown source'})"
+        label = f"row {line} ({source or 'unknown source'})"
         try:
-            _validate_review_source_identity(database, row)
+            with _database_row(line):
+                _validate_review_source_identity(database, row)
         except ValueError:
-            problems.append(f"{label}: source identity does not match the batch "
-                            "(batch_id, source_id or source_sha256 was changed)")
-        if None in row or any(value is None for value in row.values()):
-            problems.append(f"{label}: row has the wrong number of fields")
+            report(f"{label}: source identity does not match the batch "
+                   "(batch_id, source_id or source_sha256 was changed)")
+        if None in row.values():
+            report(f"{label}: row has the wrong number of fields")
             continue
         if row["decision"].strip():
-            problems.extend(f"{label}: {problem}" for problem in review_row_problems(row))
+            for problem in review_row_problems(row):
+                report(f"{label}: {problem}")
     if problems:
-        raise ValueError(f"Review CSV has {len(problems)} problem(s); nothing was imported:\n- "
-                         + "\n- ".join(problems))
-    imported = 0
-    database.execute("BEGIN IMMEDIATE")
+        message = (f"Review CSV has {total} problem(s); nothing was imported:\n- " + "\n- ".join(problems))
+        if total > len(problems):
+            message += f"\n(only the first {len(problems)} are listed)"
+        raise ValueError(message)
+    imported = stored = 0
     try:
-        for row in rows:
-            _validate_review_source_identity(database, row)
-            if not row["decision"].strip():
-                continue
-            imported += record_review_decision(database, row, commit=False)
+        database.execute("BEGIN IMMEDIATE")
+        envelope = _verify_review_signature(database, rows, signed)
+        for line, row in enumerate(rows, start=2):
+            with _database_row(line):
+                _validate_review_source_identity(database, row)
+                if not row["decision"].strip():
+                    continue
+                values = _review_decision_values(database, row)
+            # Every value is text. Rows that turn out to be stored already count too.
+            stored += sum(len(value.encode("utf-8")) for value in values)
+            if stored > REVIEW_CSV_STORED_BYTES:
+                raise ValueError(f"Review CSV row {line} would take the stored decisions over "
+                                 f"{REVIEW_CSV_STORED_BYTES // MIB} MiB ({REVIEW_CSV_STORED_BYTES} bytes); "
+                                 "nothing was imported")
+            if envelope:
+                try:
+                    signed_imports.check_order(database, signed, values[0], values[-1], database.execute(
+                        "SELECT decision_id,decided_at FROM archive_review_decisions WHERE source_id=? "
+                        f"ORDER BY {LATEST_DECISION_ORDER} LIMIT 1", (values[1],)).fetchone())
+                except ValueError as error:
+                    raise ValueError(f"Review CSV row {line}: {error}; nothing was imported") from None
+            with _database_row(line):
+                imported += _insert_review_decision(database, values)
+                if envelope:
+                    database.execute("INSERT OR IGNORE INTO archive_signed_decisions VALUES(?,?)",
+                                     (values[0], envelope))
         database.commit()
+        # On a connection opened with autocommit=True, commit() and rollback() do nothing.
+        if database.in_transaction:
+            database.execute("COMMIT")
         return imported
-    except Exception:
+    except BaseException:  # an interruption must not leave part of the import open
         database.rollback()
+        if database.in_transaction:
+            database.execute("ROLLBACK")
         raise
 
 
@@ -1296,6 +1470,22 @@ def _validate_review_source_identity(database: sqlite3.Connection,
 def record_review_decision(database: sqlite3.Connection, row: dict[str, str], *,
                            commit: bool = True) -> int:
     """Append one non-executing, hash-bound human decision to the frozen ledger."""
+    inserted = _insert_review_decision(database, _review_decision_values(database, row))
+    if commit:
+        database.commit()
+    return inserted
+
+
+def review_decision_id(row: dict[str, str]) -> str:
+    canonical = json.dumps({key: row[key] for key in REVIEW_COLUMNS},
+                           sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(
+        ("SOVEREIGN_WORKBENCH_ARCHIVE_REVIEW_V1\0" + canonical).encode()
+    ).hexdigest()
+
+
+def _review_decision_values(database: sqlite3.Connection, row: dict[str, str]) -> tuple[str, ...]:
+    """Check one decision and return the exact values to store, in column order."""
     if set(row) != set(REVIEW_COLUMNS):
         raise ValueError("Review decision fields do not match the frozen contract")
     _validate_review_source_identity(database, row)
@@ -1308,24 +1498,20 @@ def record_review_decision(database: sqlite3.Connection, row: dict[str, str], *,
         raise ValueError("Reviewer and review_note are required")
     if row["decision"] == "NEEDS_RESEARCH" and not row["research_question"].strip():
         raise ValueError("NEEDS_RESEARCH requires a research question")
-    canonical = json.dumps({key: row[key] for key in REVIEW_COLUMNS},
-                           sort_keys=True, separators=(",", ":"))
-    decision_id = hashlib.sha256(
-        ("SOVEREIGN_WORKBENCH_ARCHIVE_REVIEW_V1\0" + canonical).encode()
-    ).hexdigest()
-    cursor = database.execute(
+    return (review_decision_id(row), row["source_id"], row["batch_id"], row["decision"], row["topic"],
+            row["maturity"], row["authority"], row["confidence"], row["privacy_status"],
+            row["canonical_status"], row["review_note"], row["supersedes"], row["replaced_by"],
+            row["research_question"], row["reviewer"].strip(), _now())
+
+
+def _insert_review_decision(database: sqlite3.Connection, values: tuple[str, ...]) -> int:
+    return database.execute(
         "INSERT OR IGNORE INTO archive_review_decisions("
         "decision_id,source_id,batch_id,decision,topic,maturity,authority,confidence,privacy_status,"
         "canonical_status,review_note,supersedes,replaced_by,research_question,reviewer,decided_at"
         ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (decision_id, row["source_id"], row["batch_id"], row["decision"], row["topic"],
-         row["maturity"], row["authority"], row["confidence"], row["privacy_status"],
-         row["canonical_status"], row["review_note"], row["supersedes"], row["replaced_by"],
-         row["research_question"], row["reviewer"].strip(), _now()),
-    )
-    if commit:
-        database.commit()
-    return cursor.rowcount
+        values,
+    ).rowcount
 
 
 def _research_ticket(decision_id: str, source_id: str, source_sha256: str, topic: str,
@@ -1383,128 +1569,447 @@ def _expected_ticket(database: sqlite3.Connection, ticket_id: str) -> dict[str, 
     return _research_ticket(*rows[0])
 
 
+# Provisional limits from design contract v0.2. The first group is checked before the database is opened.
+RESEARCH_FILE_BYTES = 8 * MIB
+RESEARCH_LINE_BYTES = MIB  # with the line's own ending, and for blank lines too
+RESEARCH_LINES = 1_000  # that are not blank
+RESEARCH_LINE_DEPTH = 16
+RESEARCH_LINE_VALUES = 20_000
+RESEARCH_STRING_BYTES = 256 * 1024
+RESEARCH_LIST_ITEMS = 1_000
+RESEARCH_STORED_BYTES = 16 * MIB  # for the whole file
+
+RESEARCH_TEXT_FIELDS = ("ticket_id", "ticket_sha256", "source_id", "source_sha256", "question",
+                        "provider", "model", "completed_at", "return_sha256")
+RESEARCH_LIST_FIELDS = ("findings", "citations", "contradictory_evidence", "uncertainties")
+
+# One physical line with its ending: LF, CRLF or CR, as Python's text files split them. Other
+# separators, such as U+2028, are text. Nothing here backtracks.
+_PHYSICAL_LINE = re.compile(rb"[^\r\n]*+(?:\r\n?+|\n)|[^\r\n]++")
+
+
+def read_research_returns(path: Path) -> list[tuple[int, bytes]]:
+    """Read the lines that are not blank, with their line numbers, without opening the database.
+
+    The limits on the file and on each line are checked here, before any JSON is parsed.
+    """
+    data = read_import(path, RESEARCH_FILE_BYTES, "Research returns")
+    lines: list[tuple[int, bytes]] = []
+    for number, found in enumerate(_PHYSICAL_LINE.finditer(data), start=1):
+        if found.end() - found.start() > RESEARCH_LINE_BYTES:
+            raise ValueError(f"Research return line {number} is over {RESEARCH_LINE_BYTES // MIB} MiB "
+                             f"({RESEARCH_LINE_BYTES} bytes)")
+        line = found[0]
+        try:
+            if not line.decode("utf-8").strip():
+                continue
+        except UnicodeDecodeError as error:
+            raise ValueError(f"Research return line {number} is not valid UTF-8 text") from error
+        if len(lines) == RESEARCH_LINES:
+            raise ValueError(f"Research return line {number} is over the limit of {RESEARCH_LINES} lines "
+                             "that are not blank")
+        with _research_line(number):
+            scan_json(line, max_depth=RESEARCH_LINE_DEPTH, max_values=RESEARCH_LINE_VALUES,
+                      max_string=RESEARCH_STRING_BYTES)
+        lines.append((number, line))
+    return lines
+
+
+@contextmanager
+def _research_line(number: int):
+    """Name the line in an error. A database error keeps its type and SQLite code."""
+    try:
+        yield
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Research return line {number} is not valid JSON") from error
+    except ValueError as error:
+        raise ValueError(f"Research return line {number}: {error}") from error
+    except sqlite3.Error as error:
+        error.add_note(f"line {number}")
+        raise
+
+
+def _research_return_row(database: sqlite3.Connection, line: bytes) -> tuple[str, ...]:
+    """Check one return against its ticket, and give the row to store."""
+    value = json.loads(line.decode("utf-8"))
+    if not isinstance(value, dict) or set(value) != RESEARCH_RETURN_FIELDS:
+        raise ValueError("Research return fields do not match the frozen contract")
+    if value["contract_version"] != "sovereign.workbench.research-evidence-return.v1":
+        raise ValueError("Unsupported research evidence return contract")
+    if value["authority"] != "NONE":
+        raise ValueError("Research evidence returns must have no authority")
+    for field in RESEARCH_TEXT_FIELDS:
+        if not isinstance(value[field], str) or not value[field].strip():
+            raise ValueError(f"Research return {field} must be non-empty text")
+    for field in RESEARCH_LIST_FIELDS:
+        if not isinstance(value[field], list):
+            raise ValueError(f"Research return {field} must be a list")
+    for field in RESEARCH_LIST_FIELDS:
+        if len(value[field]) > RESEARCH_LIST_ITEMS:
+            raise ValueError(f"Research return {field} has more than {RESEARCH_LIST_ITEMS} items")
+    expected = _expected_ticket(database, value["ticket_id"])
+    for field in ("ticket_id", "ticket_sha256", "source_id", "source_sha256", "question"):
+        if value[field] != expected[field]:
+            raise ValueError(f"Research return {field} does not match its frozen ticket")
+    hash_input = {key: value[key] for key in RESEARCH_RETURN_FIELDS - {"return_sha256"}}
+    canonical = json.dumps(hash_input, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    calculated = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if value["return_sha256"] != calculated:
+        raise ValueError("Research return package hash is invalid")
+    return (f"RR-{calculated[:24]}", value["ticket_id"], value["ticket_sha256"], value["source_id"],
+            value["source_sha256"], value["question"], value["provider"], value["model"], value["completed_at"],
+            *(json.dumps(value[field], ensure_ascii=False, sort_keys=True) for field in RESEARCH_LIST_FIELDS),
+            calculated, "NONE", _now())
+
+
+def _require_no_transaction(database: sqlite3.Connection) -> None:
+    if database.in_transaction:
+        raise RuntimeError("Research-return import refused: the connection is already in a transaction")
+
+
 def import_research_evidence_returns(database: sqlite3.Connection, input_path: Path) -> int:
     """Append hash-bound provider evidence; never changes review or operational authority."""
-    imported = 0
-    with input_path.open(encoding="utf-8") as stream:
-        for line_number, line in enumerate(stream, start=1):
-            if not line.strip():
-                continue
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Research return line {line_number} is not valid JSON") from exc
-            if not isinstance(value, dict) or set(value) != RESEARCH_RETURN_FIELDS:
-                raise ValueError("Research return fields do not match the frozen contract")
-            if value["contract_version"] != "sovereign.workbench.research-evidence-return.v1":
-                raise ValueError("Unsupported research evidence return contract")
-            if value["authority"] != "NONE":
-                raise ValueError("Research evidence returns must have no authority")
-            for field in ("ticket_id", "ticket_sha256", "source_id", "source_sha256",
-                          "question", "provider", "model", "completed_at", "return_sha256"):
-                if not isinstance(value[field], str) or not value[field].strip():
-                    raise ValueError(f"Research return {field} must be non-empty text")
-            for field in ("findings", "citations", "contradictory_evidence", "uncertainties"):
-                if not isinstance(value[field], list):
-                    raise ValueError(f"Research return {field} must be a list")
-            expected = _expected_ticket(database, value["ticket_id"])
-            for field in ("ticket_id", "ticket_sha256", "source_id", "source_sha256", "question"):
-                if value[field] != expected[field]:
-                    raise ValueError(f"Research return {field} does not match its frozen ticket")
-            hash_input = {key: value[key] for key in sorted(RESEARCH_RETURN_FIELDS - {"return_sha256"})}
-            canonical = json.dumps(hash_input, ensure_ascii=False, sort_keys=True,
-                                   separators=(",", ":"))
-            calculated = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            if value["return_sha256"] != calculated:
-                raise ValueError("Research return package hash is invalid")
-            return_id = f"RR-{calculated[:24]}"
-            cursor = database.execute(
-                "INSERT OR IGNORE INTO archive_research_evidence_returns VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (return_id, value["ticket_id"], value["ticket_sha256"], value["source_id"],
-                 value["source_sha256"], value["question"], value["provider"], value["model"],
-                 value["completed_at"], json.dumps(value["findings"], ensure_ascii=False, sort_keys=True),
-                 json.dumps(value["citations"], ensure_ascii=False, sort_keys=True),
-                 json.dumps(value["contradictory_evidence"], ensure_ascii=False, sort_keys=True),
-                 json.dumps(value["uncertainties"], ensure_ascii=False, sort_keys=True),
-                 calculated, "NONE", _now()),
-            )
-            imported += cursor.rowcount
-    database.commit()
-    return imported
+    _require_no_transaction(database)
+    return import_research_lines(database, read_research_returns(input_path))
 
 
+def import_research_lines(database: sqlite3.Connection, lines: list[tuple[int, bytes]]) -> int:
+    """Import lines from read_research_returns in one transaction of its own, or import nothing.
+
+    If the commit fails, the error's ``failed_commit`` holds what is needed to find out what was saved:
+    each row with whether it was stored before this import, the number of new rows, and whether
+    the transaction was still open, in which case nothing was committed. If the rollback fails as
+    well, the error has ``rollback_failed`` and a note that says why.
+    """
+    _require_no_transaction(database)
+    imported = stored = 0
+    batch: dict[str, tuple[tuple[str, ...], bool]] = {}
+    try:
+        database.execute("BEGIN IMMEDIATE")
+        for number, line in lines:
+            with _research_line(number):
+                row = _research_return_row(database, line)
+                # Every value is text. Rows that turn out to be stored already count too.
+                stored += sum(len(value.encode("utf-8")) for value in row)
+                if stored > RESEARCH_STORED_BYTES:
+                    raise ValueError(f"the stored returns would be over {RESEARCH_STORED_BYTES // MIB} MiB "
+                                     f"({RESEARCH_STORED_BYTES} bytes)")
+                new = database.execute("INSERT OR IGNORE INTO archive_research_evidence_returns "
+                                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row).rowcount
+            imported += new
+            # A return repeated in this file is judged by its first line, which may have stored it.
+            batch.setdefault(row[0], (row, not new))
+        try:
+            database.commit()
+            # On a connection opened with autocommit=True, commit() and rollback() do nothing.
+            if database.in_transaction:
+                database.execute("COMMIT")
+        except sqlite3.Error as error:
+            error.failed_commit = (list(batch.values()), imported, database.in_transaction)
+            raise
+        return imported
+    except BaseException as error:  # an interruption must not leave part of the import open
+        try:
+            database.rollback()
+            if database.in_transaction:
+                database.execute("ROLLBACK")
+        except sqlite3.Error as failure:  # report the first error, which says what went wrong
+            error.rollback_failed = True
+            error.add_note(f"the rollback also failed: {failure}")
+        raise
+
+
+def research_returns_are_stored(state_db: Path, batch: list[tuple[tuple[str, ...], bool]]) -> bool:
+    """Whether one fresh read-only connection finds every row, exactly, at one moment.
+
+    Only a row that was stored before the import may differ, and only in its import time, the last
+    column. If the database cannot be opened read-only this fails, with no other way in.
+    """
+    location = Path(state_db).absolute().as_posix()
+    uri = "file://" + ("" if location.startswith("/") else "/") + quote(location, safe="/:") + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as database:
+        database.execute("BEGIN")  # so that every read sees the same snapshot
+        for row, repeat in batch:
+            found = database.execute("SELECT * FROM archive_research_evidence_returns WHERE return_id=?",
+                                     row[:1]).fetchone()
+            if found is None or (found[:-1] != row[:-1] if repeat else found != row):
+                return False
+    return True
+
+
+DATASET_ALLOCATION_FILE_BYTES = 8 * MIB
+DATASET_ALLOCATION_LINE_BYTES = 64 * 1024
+DATASET_ALLOCATION_NONBLANK_LINES = 10_000
+DATASET_ALLOCATION_MAX_DEPTH = 2
+DATASET_ALLOCATION_MAX_VALUES = 32
+DATASET_ALLOCATION_STORED_BYTES = 6 * MIB
 DATASET_ALLOCATION_FIELDS = {
     "contract_version", "source_id", "source_sha256", "source_family_id", "allocation",
     "behavior_category", "reviewer", "reason", "allocation_sha256",
 }
 
 
-def import_dataset_allocations(database: sqlite3.Connection, input_path: Path) -> int:
-    """Append human dataset allocations without granting training execution authority."""
-    imported = 0
-    with input_path.open(encoding="utf-8") as stream:
-        for line_number, line in enumerate(stream, start=1):
-            if not line.strip():
-                continue
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Dataset allocation line {line_number} is not valid JSON") from exc
-            if not isinstance(value, dict) or set(value) != DATASET_ALLOCATION_FIELDS:
-                raise ValueError("Dataset allocation fields do not match the frozen contract")
-            if value["contract_version"] != "sovereign.workbench.dataset-allocation.v1":
-                raise ValueError("Unsupported dataset allocation contract")
-            for field in ("source_id", "source_sha256", "source_family_id", "allocation",
-                          "behavior_category", "reviewer", "reason", "allocation_sha256"):
-                if not isinstance(value[field], str) or not value[field].strip():
-                    raise ValueError(f"Dataset allocation {field} must be non-empty text")
-            if value["allocation"] not in DATASET_ALLOCATIONS:
-                raise ValueError("Dataset allocation has an invalid controlled value")
-            if value["behavior_category"] not in BEHAVIOR_CATEGORIES:
-                raise ValueError("Dataset allocation behavior category is invalid")
-            source = database.execute(
-                "SELECT source_sha256 FROM review_sources WHERE source_id=?", (value["source_id"],)
-            ).fetchone()
-            if not source or source[0] != value["source_sha256"]:
-                raise ValueError("Dataset allocation source identity mismatch")
-            latest = database.execute(
-                "SELECT decision,privacy_status,canonical_status FROM archive_review_decisions "
-                "WHERE source_id=? ORDER BY decided_at DESC,decision_id DESC LIMIT 1",
-                (value["source_id"],),
-            ).fetchone()
-            if not latest:
-                raise ValueError("Dataset allocation requires a human review decision")
-            if value["allocation"] in {"TRAIN_ELIGIBLE", "HELD_OUT_LOCKED"}:
-                if latest[1] != "Reviewed":
-                    raise ValueError("Training and held-out allocations require a privacy-reviewed source")
-            family_splits = database.execute(
-                "SELECT DISTINCT allocation FROM archive_dataset_allocations WHERE source_family_id=? "
-                "AND allocation IN ('TRAIN_ELIGIBLE','HELD_OUT_LOCKED')",
-                (value["source_family_id"],),
-            ).fetchall()
-            desired = value["allocation"]
-            if family_splits and desired in {"TRAIN_ELIGIBLE", "HELD_OUT_LOCKED"}:
-                if any(row[0] != desired for row in family_splits):
-                    raise ValueError("A source family cannot cross the train and held-out boundary")
-            hash_input = {key: value[key] for key in sorted(DATASET_ALLOCATION_FIELDS - {"allocation_sha256"})}
-            canonical = json.dumps(hash_input, ensure_ascii=False, sort_keys=True,
-                                   separators=(",", ":"))
-            calculated = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            if value["allocation_sha256"] != calculated:
-                raise ValueError("Dataset allocation hash is invalid")
-            allocation_id = f"DA-{calculated[:24]}"
-            try:
-                cursor = database.execute(
-                    "INSERT OR IGNORE INTO archive_dataset_allocations VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (allocation_id, value["source_id"], value["source_sha256"],
-                     value["source_family_id"], desired, value["behavior_category"],
-                     value["reviewer"].strip(), value["reason"].strip(), calculated, _now()),
+def _trusted_splits(database):
+    # Declared family IDs may add constraints but cannot split a derived family.
+    from .family_audit import audit_family_lineage
+    families = audit_family_lineage(database)["families"]
+    lineage = {source: group["family_id"] for group in families for source in group["source_ids"]}
+    splits = {}
+    def check(source, allocation):
+        if allocation in {"TRAIN_ELIGIBLE", "HELD_OUT_LOCKED"}:
+            family = lineage.get(source)
+            if not family or splits.setdefault(family, allocation) != allocation:
+                raise ValueError("A derived source family cannot cross the train and held-out boundary")
+    for source, allocation in database.execute("SELECT source_id,allocation FROM archive_dataset_allocations"):
+        check(source, allocation)
+    return check
+
+
+def _check_allocation_nesting(line: bytes, number: int) -> None:
+    """Check container depth only. Leave syntax errors to json.loads."""
+    depth = 0
+    quoted = False
+    characters = iter(line)
+    for byte in characters:
+        if quoted:
+            if byte == ord("\\"):
+                next(characters, None)  # Skip an escaped quote or backslash too.
+            elif byte == ord('"'):
+                quoted = False
+        elif byte == ord('"'):
+            quoted = True
+        elif byte in b"[{":
+            depth += 1
+            if depth > DATASET_ALLOCATION_MAX_DEPTH:
+                raise ValueError(
+                    f"archive-dataset-allocate: physical line {number} exceeds the "
+                    f"JSON nesting limit of {DATASET_ALLOCATION_MAX_DEPTH} levels"
                 )
-            except sqlite3.IntegrityError as exc:
-                raise ValueError("A source already has a different immutable dataset allocation") from exc
-            imported += cursor.rowcount
-    database.commit()
+        elif byte in b"]}" and depth:
+            depth -= 1
+
+
+# Skip keys and closing delimiters. Match each string or bare scalar as one
+# token, including the non-finite numbers accepted by Python's json.loads.
+_ALLOCATION_VALUE_TOKEN = re.compile(
+    rb'"[^"\\]*+(?:\\.[^"\\]*+)*+"(?P<key>[ \t]*+:)?+'
+    rb'|[\[{]'
+    rb'|(?:true|false|null|NaN|-?Infinity|-?\d++(?:\.\d++)?+(?:[eE][+-]?\d++)?+)(?=[\s,\]}]|\Z)'
+    rb'|(?P<unknown>[^\s,\]}:])'
+)
+
+
+def _check_allocation_values(line: bytes, number: int) -> None:
+    """Count values without building them or diagnosing malformed JSON."""
+    values = 0
+    for token in _ALLOCATION_VALUE_TOKEN.finditer(line):
+        if token.lastgroup == "unknown":
+            return  # Leave unrecognized text, including unterminated strings, to json.loads.
+        if token.lastgroup == "key":
+            continue
+        values += 1
+        if values > DATASET_ALLOCATION_MAX_VALUES:
+            raise ValueError(
+                f"archive-dataset-allocate: physical line {number} exceeds the "
+                f"limit of {DATASET_ALLOCATION_MAX_VALUES} JSON values"
+            )
+
+
+def read_dataset_allocations(path: Path) -> bytes:
+    data = read_import(path, DATASET_ALLOCATION_FILE_BYTES, "archive-dataset-allocate")
+    # End offsets include the original terminator. EOF also checks a final partial line.
+    start = 0
+    endings = re.compile(rb"\r\n?|\n|\Z")
+    for number, boundary in enumerate(endings.finditer(data), start=1):
+        if boundary.end() - start > DATASET_ALLOCATION_LINE_BYTES:
+            raise ValueError(
+                f"archive-dataset-allocate: physical line {number} exceeds the "
+                f"{DATASET_ALLOCATION_LINE_BYTES // 1024} KiB line limit"
+            )
+        start = boundary.end()
+
+    # Finish both raw byte checks before decoding. Use the same physical boundaries
+    # so decoding cannot read ahead past the first excess non-blank line.
+    nonblank = 0
+    start = 0
+    for number, boundary in enumerate(endings.finditer(data), start=1):
+        try:
+            line = data[start:boundary.start()].decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(
+                f"archive-dataset-allocate: invalid UTF-8 on physical line {number}"
+            ) from None
+        start = boundary.end()
+        if not line.strip():
+            continue
+        nonblank += 1
+        if nonblank > DATASET_ALLOCATION_NONBLANK_LINES:
+            raise ValueError(
+                f"archive-dataset-allocate: physical line {number} exceeds the limit of "
+                f"{DATASET_ALLOCATION_NONBLANK_LINES:,} non-blank lines"
+            )
+
+    # Complete nesting checks across the whole file before counting any values.
+    for check in (_check_allocation_nesting, _check_allocation_values):
+        start = 0
+        for number, boundary in enumerate(endings.finditer(data), start=1):
+            if boundary.start() > start:
+                check(data[start:boundary.start()], number)
+            start = boundary.end()
+    return data
+
+
+def import_dataset_allocations(database: sqlite3.Connection, input_path: Path,
+                               signature: Path | None = None) -> int:
+    data = read_dataset_allocations(input_path)
+    return import_dataset_allocation_bytes(
+        database, data, signed_imports.read_envelope(signature, data) if signature else None)
+
+
+def allocated_sources(data: bytes) -> list[str]:
+    """The sources named in the bytes from read_dataset_allocations, before other checks."""
+    values = [json.loads(line) for line in io.StringIO(data.decode("utf-8"), newline=None) if line.strip()]
+    if not all(isinstance(value, dict) and isinstance(value.get("source_id"), str) for value in values):
+        raise ValueError("Dataset allocation fields do not match the frozen contract")
+    return [value["source_id"] for value in values]
+
+
+def _record_signed_allocations(database: sqlite3.Connection, bound: list[tuple[str, ...]],
+                               signed: SignedFile | None) -> None:
+    """Tie each allocation to the signed decision it rests on, which must still be the latest."""
+    if signed is None and not signed_imports.signatures_required(database):
+        return
+    trusted = signed_imports.signed_decisions(database)
+    decisions = {}
+    for row in bound:
+        decisions[row[1]] = database.execute(
+            f"SELECT decision_id FROM archive_review_decisions WHERE source_id=? "
+            f"ORDER BY {LATEST_DECISION_ORDER} LIMIT 1", (row[1],)).fetchone()[0]
+    envelope = signed_imports.verify(
+        database, signed, purpose=signed_imports.ALLOCATION, reviewers={row[6] for row in bound},
+        subject=signed_imports.decisions_subject(decisions))
+    if not trusted.issuperset(decisions.values()):
+        raise ValueError("An allocation rests on a review decision that no trusted reviewer signed")
+    database.executemany("INSERT OR IGNORE INTO archive_signed_allocations VALUES(?,?,?)",
+                         [(row[0], decisions[row[1]], envelope) for row in bound])
+
+
+def import_dataset_allocation_bytes(database: sqlite3.Connection, data: bytes,
+                                    signed: SignedFile | None = None) -> int:
+    """Append human allocations atomically without granting training execution authority.
+
+    ``signed`` is required once the database has enrolled a reviewer. It must cover ``data``.
+    """
+    command = "archive-dataset-allocate"
+    if database.in_transaction:
+        raise ValueError(f"{command}: the connection is already in a transaction")
+
+    imported = stored = 0
+    line_number = None
+    committing = False
+    try:
+        database.execute("BEGIN")
+        check_split = _trusted_splits(database)
+        rows = []
+        with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8") as stream:
+            for line_number, line in enumerate(stream, start=1):
+                if not line.strip():
+                    continue
+                value = json.loads(line)
+                bound = _allocation_bindings(database, value, check_split)
+                # Charge attempts, including rows SQLite will ignore. Never regenerate
+                # the timestamp or reformat a field between accounting and binding.
+                stored += sum(len(field.encode("utf-8")) for field in bound)
+                if stored > DATASET_ALLOCATION_STORED_BYTES:
+                    raise ValueError(
+                        f"stored allocations exceed {DATASET_ALLOCATION_STORED_BYTES // MIB} MiB "
+                        f"({DATASET_ALLOCATION_STORED_BYTES} bytes)"
+                    )
+                try:
+                    cursor = database.execute(
+                        "INSERT OR IGNORE INTO archive_dataset_allocations VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        bound,
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise ValueError("A source already has a different immutable dataset allocation") from exc
+                imported += cursor.rowcount
+                rows.append(bound)
+
+        line_number = None
+        _record_signed_allocations(database, rows, signed)
+        committing = True
+        database.execute("COMMIT")
+    except BaseException as exc:
+        # Explicit SQL also works when Python's connection autocommit is enabled.
+        active = database.in_transaction
+        if active:
+            database.execute("ROLLBACK")
+        if isinstance(exc, json.JSONDecodeError) and line_number is not None:
+            reason = "invalid JSON"
+        elif isinstance(exc, sqlite3.Error):
+            reason = "SQLite error during COMMIT" if committing else "SQLite database error"
+        elif isinstance(exc, UnicodeError):
+            reason = "invalid Unicode"
+        elif isinstance(exc, ValueError):
+            reason = str(exc)
+        else:
+            raise  # In particular, propagate interruption after rollback.
+
+        location = f" physical line {line_number}:" if line_number is not None else ""
+        # A COMMIT error with no active transaction does not establish non-commit.
+        outcome = ". Nothing was imported" if not committing or active else ""
+        raise ValueError(f"{command}:{location} {reason}{outcome}") from exc
     return imported
+
+
+def _allocation_bindings(database: sqlite3.Connection, value, check_split) -> tuple[str, ...]:
+    if not isinstance(value, dict) or set(value) != DATASET_ALLOCATION_FIELDS:
+        raise ValueError("Dataset allocation fields do not match the frozen contract")
+    if value["contract_version"] != "sovereign.workbench.dataset-allocation.v1":
+        raise ValueError("Unsupported dataset allocation contract")
+    for field in ("source_id", "source_sha256", "source_family_id", "allocation",
+                  "behavior_category", "reviewer", "reason", "allocation_sha256"):
+        if not isinstance(value[field], str) or not value[field].strip():
+            raise ValueError(f"Dataset allocation {field} must be non-empty text")
+    if value["allocation"] not in DATASET_ALLOCATIONS:
+        raise ValueError("Dataset allocation has an invalid controlled value")
+    if value["behavior_category"] not in BEHAVIOR_CATEGORIES:
+        raise ValueError("Dataset allocation behavior category is invalid")
+    source = database.execute(
+        "SELECT source_sha256 FROM review_sources WHERE source_id=?", (value["source_id"],)
+    ).fetchone()
+    if not source or source[0] != value["source_sha256"]:
+        raise ValueError("Dataset allocation source identity mismatch")
+    latest = database.execute(
+        "SELECT decision,privacy_status,canonical_status FROM archive_review_decisions "
+        "WHERE source_id=? ORDER BY decided_at DESC,decision_id DESC LIMIT 1",
+        (value["source_id"],),
+    ).fetchone()
+    if not latest:
+        raise ValueError("Dataset allocation requires a human review decision")
+    if value["allocation"] in {"TRAIN_ELIGIBLE", "HELD_OUT_LOCKED"}:
+        if latest[1] != "Reviewed":
+            raise ValueError("Training and held-out allocations require a privacy-reviewed source")
+    check_split(value["source_id"], value["allocation"])
+    family_splits = database.execute(
+        "SELECT DISTINCT allocation FROM archive_dataset_allocations WHERE source_family_id=? "
+        "AND allocation IN ('TRAIN_ELIGIBLE','HELD_OUT_LOCKED')",
+        (value["source_family_id"],),
+    ).fetchall()
+    desired = value["allocation"]
+    if family_splits and desired in {"TRAIN_ELIGIBLE", "HELD_OUT_LOCKED"}:
+        if any(row[0] != desired for row in family_splits):
+            raise ValueError("A source family cannot cross the train and held-out boundary")
+    hash_input = {key: value[key] for key in sorted(DATASET_ALLOCATION_FIELDS - {"allocation_sha256"})}
+    canonical = json.dumps(hash_input, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"))
+    calculated = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if value["allocation_sha256"] != calculated:
+        raise ValueError("Dataset allocation hash is invalid")
+    allocation_id = f"DA-{calculated[:24]}"
+    return (allocation_id, value["source_id"], value["source_sha256"],
+            value["source_family_id"], desired, value["behavior_category"],
+            value["reviewer"].strip(), value["reason"].strip(), calculated, _now())
 
 
 def export_staging_manifest(database: sqlite3.Connection, output: Path) -> dict[str, object]:
@@ -1517,6 +2022,9 @@ def export_staging_manifest(database: sqlite3.Connection, output: Path) -> dict[
         "FROM ranked d JOIN review_sources s ON s.source_id=d.source_id "
         "WHERE d.decision_rank=1 AND d.decision='APPROVE' ORDER BY d.decision_id"
     ).fetchall()
+    if signed_imports.signatures_required(database):
+        if not {row[0] for row in rows} <= signed_imports.signed_decisions(database):
+            raise ValueError("A staging manifest requires a trusted signature on every approved decision")
     items = [{"decision_id": decision_id, "source_path": str(Path(root) / relative_path),
               "source_sha256": digest, "proposed_relative_target": str(Path(topic) / maturity / relative_path),
               "operation": "copy", "status": "PROPOSED", "authority_required": "filesystem.write"}
@@ -1549,9 +2057,16 @@ def export_training_split(database: sqlite3.Connection, train: Path, evaluation:
         "WHERE d.decision_rank=1 AND a.allocation IN ('TRAIN_ELIGIBLE','HELD_OUT_LOCKED') "
         "ORDER BY d.source_id"
     ).fetchall()
+    _trusted_splits(database)
     if len(rows) < 400:
         raise ValueError("At least 400 human-reviewed allocated examples are required for dataset export")
     train_rows, eval_rows = [], []
+    if signed_imports.signatures_required(database):
+        decisions = signed_imports.signed_decisions(database)
+        allocations = signed_imports.signed_allocations(database)
+        if any(row[0] not in decisions or (row[1], row[0]) not in allocations for row in rows):
+            raise ValueError("Dataset export requires a trusted signature on every current decision "
+                             "and on the allocation made from it")
     family_splits: dict[str, str] = {}
     category_counts = {category: 0 for category in BEHAVIOR_CATEGORIES}
     train_category_counts = {category: 0 for category in BEHAVIOR_CATEGORIES}

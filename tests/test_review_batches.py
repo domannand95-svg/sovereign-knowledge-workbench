@@ -395,7 +395,10 @@ def _allocation(row: dict[str, str], index: int, allocation: str) -> dict[str, s
 
 
 def test_dataset_export_requires_approved_immutable_balanced_300_100_allocations(tmp_path: Path):
-    source = tmp_path / "source"; source.mkdir(); make_files(source, 400)
+    source = tmp_path / "source"; source.mkdir()
+    # Distinct names and contents for genuinely separate lineage groups.
+    for i in range(400):
+        (source / f"record{i:03}.txt").write_text(f"record {i}", encoding="utf-8")
     review = tmp_path / "review.csv"; allocations_path = tmp_path / "allocations.jsonl"
     with connect(tmp_path / "state.db") as database:
         admit(database, source, scan_files(source)); batch = create_next(database, limit=400)

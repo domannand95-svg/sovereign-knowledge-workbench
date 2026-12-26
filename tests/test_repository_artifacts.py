@@ -22,11 +22,11 @@ def test_repository_route_is_hash_bound_excluded_immutable_and_does_not_move(tmp
         with pytest.raises(ValueError, match="hash mismatch"):
             route_repository_artifact(
                 database, source_id=row[0], source_sha256="0" * 64,
-                repository_name="example", canonical_path=canonical,
+                repository_name="example", canonical_path=canonical, repository_root=canonical.parent,
                 relationship="SUPERSEDED_REPOSITORY_COPY", reviewer="Reviewer", reason="newer copy")
         route_id = route_repository_artifact(
             database, source_id=row[0], source_sha256=row[1],
-            repository_name="example", canonical_path=canonical,
+            repository_name="example", canonical_path=canonical, repository_root=canonical.parent,
             relationship="SUPERSEDED_REPOSITORY_COPY", reviewer="Reviewer", reason="newer copy")
         assert route_id.startswith("RAR-")
         assert database.execute(

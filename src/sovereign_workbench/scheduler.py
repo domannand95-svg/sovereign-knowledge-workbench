@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .private_paths import connect_state
+
 import http.client
 import json
 import hashlib
@@ -140,8 +142,7 @@ CREATE TABLE IF NOT EXISTS model_jobs (
 
 
 def connect_schedule(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    database = sqlite3.connect(path)
+    database = connect_state(path)
     database.executescript(MODEL_SCHEMA)
     columns = {row[1] for row in database.execute("PRAGMA table_info(model_jobs)")}
     if "runner_token" not in columns:

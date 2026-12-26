@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import sqlite3
 import sys
+from contextlib import contextmanager
 from pathlib import Path
+from traceback import walk_tb
 
 from .adapters import AdapterError, request_sovereign_authorization, validate_with_bki
 from .package import build_review_package, canonical_json, write_review_package
@@ -13,14 +17,14 @@ from .jobs import connect, enqueue, failed_jobs, run_pending, status_counts
 from .roles import RolePolicyError, evaluate_tool_eligibility, load_role_policy
 from .reviews import admit_completed, decide, list_candidates, verify_decisions
 from .scheduler import connect_schedule, enqueue_schedule, load_workers, run_pending_schedule, run_schedule, schedule_counts
-from .staging import (StagingError, build_plan as build_stage_plan, connect as connect_staging,
+from .staging import (StagingError, staging_proposal, build_plan as build_stage_plan, connect as connect_staging,
                       execute as execute_stage, recover as recover_staging, rollback as rollback_stage,
                       status_counts as staging_status_counts, prepare_retry, validate_execution_preconditions)
 from .review_batches import (admit as admit_review_sources, connect as connect_review_batches,
                              counts as review_batch_counts, commit_prepared_batch as commit_prepared_review_batch,
                              prepare_next as prepare_review_batch,
                              pending_source_ids, stale_pending as stale_pending_sources,
-                             export_review_csv, export_review_xlsx, import_review_csv,
+                             export_review_csv, export_review_xlsx, import_review_rows, parse_review_csv, read_review_csv_bytes,
                              relationship_counts, routing_counts,
                              open_import_exclusions, record_import_exclusions,
                              stored_text_inventory, pending_overview)
@@ -29,16 +33,20 @@ from .review_batches import _check_limit as check_batch_limit
 from .review_batches import export_research_tickets, export_staging_manifest, export_training_split
 from .review_batches import list_intake_roots, register_intake_root
 from .search import connect_readonly, search_archive
-from .review_batches import import_dataset_allocations, import_research_evidence_returns
+from .bounded_import import MIB, _absolute
+from .review_batches import DATASET_ALLOCATION_FILE_BYTES, import_dataset_allocation_bytes, read_dataset_allocations
+from .review_batches import allocated_sources, review_decision_id, review_subject
+from . import signed_imports
+from .review_batches import import_research_lines, read_research_returns, research_returns_are_stored
 from .intake import scan_files
 from .analysis import classify, privacy_findings
 from .epistemic import assess
 from .taxonomy import load_taxonomy
 from .local_model import ModelError, checked_config_from_environment, classify_with_local_model
 from .relationships import detect_relationships
-from .family_review import (build_family_proposals, decide_boundary, family_report,
-                            generate_research_tickets, import_evidence_return,
-                            propose_synthesis)
+from .family_review import (build_family_proposals, decide_boundary, evidence_return_is_stored,
+                            family_report, generate_research_tickets, import_evidence_return,
+                            propose_synthesis, read_evidence_return)
 from .family_audit import export_family_audit
 from .section_dataset import (export_section_dataset_audit, export_section_dataset_summary,
                               materialize_approved_section_split)
@@ -198,6 +206,25 @@ def parser() -> argparse.ArgumentParser:
     batch_export.add_argument("--xlsx", action="store_true", help="Export a formatted Excel review workbook")
     batch_import = commands.add_parser("archive-review-import", help="Import hash-bound human review decisions")
     batch_import.add_argument("review_csv", type=Path); batch_import.add_argument("--state-db", required=True, type=Path)
+    batch_import.add_argument("--signature", type=Path,
+                              help="the reviewer's signature file; required once a reviewer is enrolled")
+    reviewer_key = commands.add_parser("archive-reviewer-key", help="Create a reviewer's signing key (run by the reviewer)")
+    reviewer_key.add_argument("private_key", type=Path, help="new file to write; it is protected by a passphrase")
+    reviewer_enrol = commands.add_parser("archive-reviewer-enrol", help="Trust a reviewer's key; this database "
+                                         "then refuses unsigned imports for good")
+    reviewer_enrol.add_argument("--reviewer", required=True); reviewer_enrol.add_argument("--public-key", required=True)
+    reviewer_enrol.add_argument("--state-db", required=True, type=Path)
+    reviewer_revoke = commands.add_parser("archive-reviewer-revoke", help="Stop trusting a reviewer's key and "
+                                          "everything it signed")
+    reviewer_revoke.add_argument("--public-key", required=True); reviewer_revoke.add_argument("--reason", required=True)
+    reviewer_revoke.add_argument("--state-db", required=True, type=Path)
+    import_sign = commands.add_parser("archive-import-sign", help="Sign a completed review CSV or an allocation "
+                                      "file (run by the reviewer; no database needed)")
+    import_sign.add_argument("review_csv", type=Path)
+    import_sign.add_argument("--allocations", type=Path, help="sign this allocation file, which rests on the "
+                             "decisions in the review CSV, instead of the review CSV")
+    import_sign.add_argument("--reviewer", required=True); import_sign.add_argument("--private-key", required=True, type=Path)
+    import_sign.add_argument("--output", required=True, type=Path)
     batch_status = commands.add_parser("archive-batch-status", help="Show durable archive review counts")
     batch_status.add_argument("--state-db", required=True, type=Path)
     batch_status.add_argument("--format", choices=("auto", "json", "text"), default="auto",
@@ -221,6 +248,8 @@ def parser() -> argparse.ArgumentParser:
     dataset_allocate = commands.add_parser("archive-dataset-allocate", help="Import immutable human dataset allocations")
     dataset_allocate.add_argument("input", type=Path)
     dataset_allocate.add_argument("--state-db", required=True, type=Path)
+    dataset_allocate.add_argument("--signature", type=Path,
+                                  help="the reviewer's signature file; required once a reviewer is enrolled")
     family_build = commands.add_parser("archive-family-build", help="Build inert candidate document families and claim matrices")
     family_build.add_argument("--state-db", required=True, type=Path)
     family_show = commands.add_parser("archive-family-show", help="Show one candidate family review report")
@@ -272,6 +301,7 @@ def parser() -> argparse.ArgumentParser:
     repository_route = commands.add_parser(
         "archive-repository-route", help="Append a hash-bound repository-artifact route")
     repository_route.add_argument("source_id"); repository_route.add_argument("source_sha256")
+    repository_route.add_argument("--repository-root", type=Path, required=True)
     repository_route.add_argument("repository_name"); repository_route.add_argument("canonical_path", type=Path)
     repository_route.add_argument("relationship", choices=["SUPERSEDED_REPOSITORY_COPY",
                                                            "REPOSITORY_PROVENANCE_COPY",
@@ -300,6 +330,71 @@ def _use_utf8_output() -> None:
                 reconfigure(encoding="utf-8", errors="backslashreplace")
             except (OSError, ValueError):
                 pass
+
+
+@contextmanager
+def _names_command(command: str):
+    """Say which command refused. The shared readers and writers do not know."""
+    try:
+        yield
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{command}: {error}") from error
+
+
+def _import_family_evidence(state_db: Path, value: object) -> str:
+    """Import one return, and after a failed commit say no more than is known. Never tries again."""
+    database = None
+    try:
+        database = connect_review_batches(state_db)
+        return import_evidence_return(database, value)
+    except ValueError as error:
+        raise ValueError(f"{error}; nothing was imported") from error
+    except sqlite3.Error as error:
+        outcome = "nothing was imported"
+        if hasattr(error, "failed_commit"):
+            row, repeat, still_open = error.failed_commit
+            try:
+                if evidence_return_is_stored(state_db, row, repeat):
+                    return row[0]
+            except (OSError, ValueError, sqlite3.Error):
+                pass  # it could not be read, so it is not confirmed
+            outcome = ("nothing was imported by this attempt" if still_open
+                       else "import outcome could not be confirmed.")
+        raise ValueError(f"database error: {error}; {outcome}") from error
+    finally:
+        if database is not None:
+            database.close()
+
+
+def _import_research_returns(state_db: Path, lines: list[tuple[int, bytes]]) -> int:
+    """Import the file's returns, and after a failed commit say no more than is known. Never tries again."""
+    database = None
+    try:
+        database = connect_review_batches(state_db)
+        return import_research_lines(database, lines)
+    except ValueError as error:  # the commit was never reached
+        detail = "; ".join([str(error), *getattr(error, "__notes__", ())])
+        raise ValueError(f"{detail}; nothing was imported") from error
+    except sqlite3.Error as error:
+        outcome = "nothing was imported"
+        if hasattr(error, "failed_commit"):
+            batch, imported, still_open = error.failed_commit
+            # If the commit did not run, no new row is from this attempt, whoever has stored it since.
+            possible = not still_open or all(repeat for _, repeat in batch)
+            # After a failed rollback nothing is read back, even if no transaction seems to be open.
+            ended = not database.in_transaction and not hasattr(error, "rollback_failed")
+            try:
+                if possible and ended and research_returns_are_stored(state_db, batch):
+                    return imported
+            except (OSError, ValueError, sqlite3.Error):
+                pass  # it could not be read, so it is not confirmed
+            outcome = ("nothing was imported by this attempt" if still_open
+                       else "import outcome could not be confirmed.")
+        detail = "; ".join([*getattr(error, "__notes__", ()), str(error)])
+        raise ValueError(f"database error: {detail}; {outcome}") from error
+    finally:
+        if database is not None:
+            database.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -361,21 +456,23 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "stage-execute":
             plan = json.loads(args.plan.read_text(encoding="utf-8"))
+            proposal = staging_proposal(plan)
+            if args.state_db.exists():
+                with connect_staging(args.state_db) as database:
+                    validate_execution_preconditions(database, plan)
+            elif plan["contract_version"] == "sovereign.workbench.stage-plan.v2":
+                raise StagingError("Retry requires an existing staging journal")
+            receipt = request_sovereign_authorization(proposal)
             with connect_staging(args.state_db) as database:
-                validate_execution_preconditions(database, plan)
-                receipt = request_sovereign_authorization({"operation":"stage_copy",
-                    "target":plan.get("staged_path"), "report_sha256":plan.get("plan_id")})
                 print(json.dumps(execute_stage(database, plan, receipt,
                     max_bytes=args.max_file_mb * 1024 * 1024), sort_keys=True))
             return 0
         if args.command == "stage-rollback":
+            if not args.state_db.exists():
+                raise StagingError("Unknown staged rollback manifest")
             with connect_staging(args.state_db) as database:
-                row = database.execute("SELECT rollback_json FROM staged_operations WHERE plan_id=?", (args.plan_id,)).fetchone()
-                if not row or not row[0]: raise StagingError("Unknown staged rollback manifest")
-                manifest = json.loads(row[0])
-                receipt = request_sovereign_authorization({"operation":"rollback_stage_copy",
-                    "target":manifest["staged_path"], "report_sha256":args.plan_id})
-                print(json.dumps(rollback_stage(database, args.plan_id, receipt), sort_keys=True))
+                result = rollback_stage(database, args.plan_id, request_sovereign_authorization)
+                print(json.dumps(result, sort_keys=True))
             return 0
         if args.command == "stage-recover":
             with connect_staging(args.state_db) as database:
@@ -507,10 +604,51 @@ def main(argv: list[str] | None = None) -> int:
                 exported = (export_review_xlsx if args.xlsx else export_review_csv)(database, args.batch_id, args.output)
                 print(json.dumps({"output": str(exported.resolve()), "authority": "none"}, sort_keys=True))
             return 0
-        if args.command == "archive-review-import":
+        if args.command == "archive-reviewer-key":
+            passphrase = getpass.getpass("New passphrase: ")
+            if getpass.getpass("Repeat it: ") != passphrase:
+                raise ValueError("The passphrases do not match")
+            print(json.dumps({"public_key": signed_imports.create_key(args.private_key, passphrase)}))
+            return 0
+        if args.command == "archive-import-sign":
+            data = read_review_csv_bytes(args.review_csv)
+            rows = parse_review_csv(data)
+            purpose, subject = signed_imports.REVIEW, review_subject(rows)
+            if args.allocations:
+                data = read_dataset_allocations(args.allocations)
+                decided = {row["source_id"]: review_decision_id(row) for row in rows if (row["decision"] or "").strip()}
+                sources = allocated_sources(data)
+                if not decided.keys() >= set(sources):
+                    raise ValueError("The review CSV has no decision for an allocated source")
+                purpose = signed_imports.ALLOCATION
+                subject = signed_imports.decisions_subject({source: decided[source] for source in sources})
+            key = signed_imports.load_key(args.private_key, getpass.getpass("Passphrase: "))
+            envelope = signed_imports.sign(key, purpose=purpose, reviewer=args.reviewer, data=data, subject=subject)
+            with args.output.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(json.dumps(envelope, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+            print(json.dumps({"signed": purpose, "reviewer": envelope["reviewer"], "output": str(args.output)}))
+            return 0
+        if args.command in ("archive-reviewer-enrol", "archive-reviewer-revoke"):
             with connect_review_batches(args.state_db) as database:
-                imported = import_review_csv(database, args.review_csv)
-                print(json.dumps({"imported": imported, "authority": "none"}, sort_keys=True))
+                if args.command == "archive-reviewer-enrol":
+                    signed_imports.enrol(database, args.reviewer, args.public_key)
+                else:
+                    signed_imports.revoke(database, args.public_key, args.reason)
+            print(json.dumps({"public_key": args.public_key, "unsigned_imports_refused": True}, sort_keys=True))
+            return 0
+        if args.command == "archive-review-import":
+            data = read_review_csv_bytes(args.review_csv)  # before the database is opened or created
+            rows = parse_review_csv(data)
+            signed = signed_imports.read_envelope(args.signature, data) if args.signature else None
+            try:
+                with connect_review_batches(args.state_db) as database:
+                    imported = import_review_rows(database, rows, signed)
+            except sqlite3.Error as error:
+                where = "".join(f"{note}: " for note in getattr(error, "__notes__", ()))
+                raise ValueError(f"Review CSV import stopped on a database error: {where}{error}; "
+                                 "nothing was imported") from error
+            print(json.dumps({"imported": imported, "authority": "none",
+                              "reviewer_signature_verified": signed is not None}, sort_keys=True))
             return 0
         if args.command == "archive-batch-status":
             with connect_review_batches(args.state_db) as database:
@@ -539,9 +677,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"tickets": export_research_tickets(database, args.output), "authority": "none"}, sort_keys=True))
             return 0
         if args.command == "archive-research-import":
-            with connect_review_batches(args.state_db) as database:
-                imported = import_research_evidence_returns(database, args.input)
-                print(json.dumps({"imported": imported, "authority": "none"}, sort_keys=True))
+            with _names_command(args.command):
+                # The file is checked before the database is opened, or created.
+                imported = _import_research_returns(args.state_db, read_research_returns(args.input))
+            print(json.dumps({"imported": imported, "authority": "none"}, sort_keys=True))
             return 0
         if args.command == "archive-staging-manifest":
             with connect_review_batches(args.state_db) as database:
@@ -552,9 +691,26 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(export_training_split(database, args.train, args.evaluation), sort_keys=True))
             return 0
         if args.command == "archive-dataset-allocate":
+            try:
+                data = read_dataset_allocations(args.input)
+            except OSError as error:
+                cause = error.__cause__
+                # Only _absolute checks a folder before dropping it for "..".
+                # A missing final file also raises FileNotFoundError, in read_regular.
+                if not (isinstance(cause, FileNotFoundError) and cause.filename is not None
+                        and any(frame.f_code is _absolute.__code__ for frame, _ in walk_tb(cause.__traceback__))):
+                    raise
+                limit = DATASET_ALLOCATION_FILE_BYTES
+                raise ValueError(
+                    f"{args.command} could not be read. It must be a regular file of at most "
+                    f"{limit // MIB} MiB ({limit} bytes), not reached through a link. "
+                    "A folder in the input path does not exist."
+                ) from None
+            signed = signed_imports.read_envelope(args.signature, data) if args.signature else None
             with connect_review_batches(args.state_db) as database:
-                imported = import_dataset_allocations(database, args.input)
+                imported = import_dataset_allocation_bytes(database, data, signed)
                 print(json.dumps({"imported": imported, "authority": "none",
+                                  "reviewer_signature_verified": signed is not None,
                                   "training_authorized": False}, sort_keys=True))
             return 0
         if args.command == "archive-family-build":
@@ -577,10 +733,10 @@ def main(argv: list[str] | None = None) -> int:
                                   "authority": "none"}, ensure_ascii=False, sort_keys=True))
             return 0
         if args.command == "archive-family-evidence-import":
-            value = json.loads(args.input.read_text(encoding="utf-8"))
-            with connect_review_batches(args.state_db) as database:
-                print(json.dumps({"return_id": import_evidence_return(database, value),
-                                  "authority": "none"}, sort_keys=True))
+            with _names_command(args.command):
+                value = read_evidence_return(args.input)  # before the database is opened or created
+                return_id = _import_family_evidence(args.state_db, value)
+            print(json.dumps({"return_id": return_id, "authority": "none"}, sort_keys=True))
             return 0
         if args.command == "archive-family-synthesis":
             with connect_review_batches(args.state_db) as database:
@@ -604,14 +760,16 @@ def main(argv: list[str] | None = None) -> int:
                                   "training_authorized": False, "authority": "none"}, sort_keys=True))
             return 0
         if args.command == "archive-section-dataset-summary":
-            export_section_dataset_summary(args.audit, args.output)
+            with _names_command(args.command):
+                export_section_dataset_summary(args.audit, args.output)
             print(json.dumps({"output": str(args.output.resolve()), "authority": "none",
                               "training_authorized": False}, sort_keys=True))
             return 0
         if args.command == "archive-section-dataset-materialize":
-            manifest = materialize_approved_section_split(
-                args.audit, args.output_dir, expected_audit_sha256=args.audit_sha256,
-                reviewer=args.reviewer)
+            with _names_command(args.command):
+                manifest = materialize_approved_section_split(
+                    args.audit, args.output_dir, expected_audit_sha256=args.audit_sha256,
+                    reviewer=args.reviewer)
             print(json.dumps({"output": str(args.output_dir.resolve()),
                               "manifest_sha256": manifest["manifest_sha256"],
                               "training_authorized": False, "authority": "none"}, sort_keys=True))
@@ -653,7 +811,7 @@ def main(argv: list[str] | None = None) -> int:
             with connect_review_batches(args.state_db) as database:
                 route_id = route_repository_artifact(
                     database, source_id=args.source_id, source_sha256=args.source_sha256,
-                    repository_name=args.repository_name, canonical_path=args.canonical_path,
+                    repository_name=args.repository_name, canonical_path=args.canonical_path, repository_root=args.repository_root,
                     relationship=args.relationship, reviewer=args.reviewer, reason=args.reason)
                 print(json.dumps({"route_id": route_id, "authority": "none",
                                   "movement_authority": "not_authorized"}, sort_keys=True))
@@ -717,7 +875,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise AdapterError("Writing a review package requires --authorize-output and a configured Sovereign authorizer")
             request_sovereign_authorization({
                 "operation": "write_review_package",
-                "target": str(args.output.resolve()),
+                "target": str(args.output.absolute()),
                 "report_sha256": package["report_sha256"],
             })
             write_review_package(package, args.output)
