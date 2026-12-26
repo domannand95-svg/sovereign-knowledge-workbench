@@ -47,14 +47,12 @@ def get(port, *, source="127.0.0.1", token="test-token", contract=CONTRACT_VERSI
 
 def other_sources(count):
     sources = [f"127.0.0.{index}" for index in range(2, 2 + count)]
-    for source in sources:
-        probe = socket.socket()
-        try:
-            probe.bind((source, 0))
-        except OSError:
-            pytest.skip("additional loopback source addresses unavailable")
-        finally:
-            probe.close()
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        for source in sources:
+            try:
+                socket.create_connection(listener.getsockname(), timeout=5, source_address=(source, 0)).close()
+            except OSError:
+                pytest.skip("additional loopback source addresses unavailable")
     return sources
 
 
