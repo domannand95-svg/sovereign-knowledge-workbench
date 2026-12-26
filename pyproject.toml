@@ -14,7 +14,7 @@ pdf = ["pypdf>=5,<7"]
 dev = ["pytest>=8,<10", "jsonschema==4.26.0"]
 bki = ["jsonschema==4.26.0"]
 excel = ["XlsxWriter>=3.2,<4"]
-plugins = ["sovereign-workbench-plugins @ git+https://github.com/domannand95-svg/sovereign-workbench-plugins.git@a7ac7279f4d3610908847f7af1c383e49a853198"]
+plugins = ["sovereign-workbench-plugins @ git+https://github.com/domannand95-svg/sovereign-workbench-plugins.git@fdb85965b8c84d555453c6535f89ebf29427e8cc"]
 
 [project.scripts]
 skw = "sovereign_workbench.cli:main"

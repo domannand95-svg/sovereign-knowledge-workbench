@@ -264,7 +264,7 @@ def check_order(database: sqlite3.Connection, signed: SignedFile, decision_id: s
     # report success and change nothing.
     if (decided_at, decision_id) <= (latest[1], latest[0]):
         raise ValueError("this computer's clock is behind the time of the source's latest decision, so the "
-                         "new decision would not take effect; correct the clock and import again")
+                         "new decision would not take effect; check the clock, or import again after that time")
 
 
 _TRUSTED = ("JOIN archive_signed_imports i ON i.envelope_sha256=s.envelope_sha256 "
