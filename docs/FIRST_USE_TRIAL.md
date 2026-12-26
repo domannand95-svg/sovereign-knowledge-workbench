@@ -74,8 +74,9 @@ Dataset allocations work the same way: the reviewer adds `--allocations allocati
 signing, and you pass `--signature` to `archive-dataset-allocate`.
 
 **Enrolling the first reviewer is permanent for that database.** It then refuses every unsigned
-review CSV and allocation, and `archive-dataset-export` refuses any decision or allocation without
-a trusted signature, including ones made earlier or on the local review screen. If a key is lost or
+review CSV and allocation. `archive-dataset-export` and `archive-staging-manifest` refuse any
+decision or allocation without a trusted signature, including ones made earlier or on the local
+review screen. A file signed before a source's latest decision is refused. If a key is lost or
 exposed, run `archive-reviewer-revoke`; the work it signed must be signed again with a new key.
 
 ## 4. Find documents that need attention

@@ -1355,14 +1355,17 @@ def import_review_csv(database: sqlite3.Connection, path: Path, signature: Path 
 def review_subject(rows: list[dict[str, str | None]]) -> str:
     """The frozen subject a reviewer signs: every source of the batches as the file lists them."""
     return signed_imports.batches_subject({
-        (row["batch_id"] or "", row["source_id"] or "", row["source_sha256"] or "") for row in rows})
+        (row["batch_id"] or "", row["source_id"] or "", row["source_path"] or "", row["source_sha256"] or "")
+        for row in rows})
 
 
 def _verify_review_signature(database: sqlite3.Connection, rows: list[dict[str, str | None]],
                              signed: SignedFile | None) -> str | None:
     batches = {row["batch_id"] for row in rows}
-    members = {member for batch in batches for member in database.execute(
-        "SELECT i.batch_id,i.source_id,s.source_sha256 FROM review_batch_items i "
+    # The path is compared as the export wrote it.
+    members = {(member[0], member[1], _spreadsheet_cell(member[2]), member[3])
+               for batch in batches for member in database.execute(
+        "SELECT i.batch_id,i.source_id,s.relative_path,s.source_sha256 FROM review_batch_items i "
         "JOIN review_sources s ON s.source_id=i.source_id WHERE i.batch_id=?", (batch,))}
     reviewers = {row["reviewer"].strip() for row in rows if row["decision"].strip()}
     return signed_imports.verify(database, signed, purpose=signed_imports.REVIEW, reviewers=reviewers,
@@ -1430,6 +1433,13 @@ def import_review_rows(database: sqlite3.Connection, rows: list[dict[str, str | 
                 raise ValueError(f"Review CSV row {line} would take the stored decisions over "
                                  f"{REVIEW_CSV_STORED_BYTES // MIB} MiB ({REVIEW_CSV_STORED_BYTES} bytes); "
                                  "nothing was imported")
+            if envelope:
+                try:
+                    signed_imports.check_order(database, signed, values[0], database.execute(
+                        "SELECT decision_id,decided_at FROM archive_review_decisions WHERE source_id=? "
+                        f"ORDER BY {LATEST_DECISION_ORDER} LIMIT 1", (values[1],)).fetchone())
+                except ValueError as error:
+                    raise ValueError(f"Review CSV row {line}: {error}; nothing was imported") from None
             with _database_row(line):
                 imported += _insert_review_decision(database, values)
                 if envelope:
@@ -2012,6 +2022,9 @@ def export_staging_manifest(database: sqlite3.Connection, output: Path) -> dict[
         "FROM ranked d JOIN review_sources s ON s.source_id=d.source_id "
         "WHERE d.decision_rank=1 AND d.decision='APPROVE' ORDER BY d.decision_id"
     ).fetchall()
+    if signed_imports.signatures_required(database):
+        if not {row[0] for row in rows} <= signed_imports.signed_decisions(database):
+            raise ValueError("A staging manifest requires a trusted signature on every approved decision")
     items = [{"decision_id": decision_id, "source_path": str(Path(root) / relative_path),
               "source_sha256": digest, "proposed_relative_target": str(Path(topic) / maturity / relative_path),
               "operation": "copy", "status": "PROPOSED", "authority_required": "filesystem.write"}

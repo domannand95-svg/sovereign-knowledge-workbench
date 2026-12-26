@@ -2,14 +2,18 @@
 
 A reviewer signs the exact file they return, together with the frozen subject it is about:
 
-* review decisions: every source in the batches the file names, as they were exported;
+* review decisions: every source in the batches the file names, with its file name and hash;
 * dataset allocations: the exact review decision each allocated source rests on.
 
 The signer needs only the files, never this database. Enrolment is a local operator command,
 so whoever supplies a file cannot also make its signer trusted. Once a database has enrolled a
 reviewer, unsigned imports are refused for good, even if every key is later revoked.
 
-A signature shows which key approved a file. It does not show that the review was careful, or
+The signing time is part of what is signed, so an older file cannot replace a newer decision.
+That relies on the clocks of the reviewer and this computer.
+
+A signature shows which key approved a file. It does not cover the advisory columns of a review
+CSV, such as proposals, against changes made before the reviewer received it. It does not show that the review was careful, or
 that the key's owner kept it private.
 """
 from __future__ import annotations
@@ -19,7 +23,7 @@ import json
 import os
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
@@ -32,7 +36,8 @@ CONTRACT = "sovereign.workbench.signed-import.v1"
 REVIEW, ALLOCATION = "review-decisions", "dataset-allocations"
 ENVELOPE_BYTES = 16 * 1024
 FIELDS = ("contract_version", "purpose", "reviewer", "public_key", "file_sha256",
-          "subject_sha256", "signature")
+          "subject_sha256", "signed_at", "signature")
+CLOCK_ALLOWANCE = timedelta(minutes=5)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS archive_enrolled_reviewers (
@@ -51,6 +56,7 @@ CREATE TABLE IF NOT EXISTS archive_signed_imports (
   public_key TEXT NOT NULL REFERENCES archive_enrolled_reviewers(public_key),
   file_sha256 TEXT NOT NULL,
   subject_sha256 TEXT NOT NULL,
+  signed_at TEXT NOT NULL,
   signature TEXT NOT NULL,
   imported_at TEXT NOT NULL
 );
@@ -107,8 +113,8 @@ def _public_key(text: str) -> Ed25519PublicKey:
         raise ValueError("A reviewer public key must be 64 lowercase hexadecimal characters") from None
 
 
-def batches_subject(members: set[tuple[str, str, str]]) -> str:
-    """Digest (batch_id, source_id, source_sha256) for every source in the named batches."""
+def batches_subject(members: set[tuple[str, str, str, str]]) -> str:
+    """Digest (batch_id, source_id, source_path, source_sha256) for every source in the named batches."""
     return _digest("SOVEREIGN_WORKBENCH_FROZEN_BATCHES_V1", sorted(members))
 
 
@@ -145,7 +151,8 @@ def load_key(path: Path, passphrase: str) -> Ed25519PrivateKey:
 def sign(key: Ed25519PrivateKey, *, purpose: str, reviewer: str, data: bytes, subject: str) -> dict[str, str]:
     envelope = {"contract_version": CONTRACT, "purpose": purpose, "reviewer": reviewer.strip(),
                 "public_key": key.public_key().public_bytes_raw().hex(),
-                "file_sha256": hashlib.sha256(data).hexdigest(), "subject_sha256": subject}
+                "file_sha256": hashlib.sha256(data).hexdigest(), "subject_sha256": subject,
+                "signed_at": _now()}
     return {**envelope, "signature": key.sign(_message(envelope)).hex()}
 
 
@@ -226,11 +233,33 @@ def verify(database: sqlite3.Connection, signed: SignedFile | None, *, purpose: 
         raise ValueError("Every row must name the reviewer who signed the file")
     if envelope["subject_sha256"] != subject:
         raise ValueError("The signed batch or decisions do not match this database")
+    try:
+        signed_at = datetime.fromisoformat(envelope["signed_at"])
+        possible = signed_at.utcoffset() == timedelta(0) and signed_at <= datetime.now(timezone.utc) + CLOCK_ALLOWANCE
+    except ValueError:
+        possible = False
+    if not possible:
+        raise ValueError("The signing time is not valid, or is in the future")
     identity = _digest(CONTRACT, envelope)
-    database.execute("INSERT OR IGNORE INTO archive_signed_imports VALUES(?,?,?,?,?,?,?)",
+    database.execute("INSERT OR IGNORE INTO archive_signed_imports VALUES(?,?,?,?,?,?,?,?)",
                      (identity, purpose, envelope["public_key"], envelope["file_sha256"],
-                      envelope["subject_sha256"], envelope["signature"], _now()))
+                      envelope["subject_sha256"], envelope["signed_at"], envelope["signature"], _now()))
     return identity
+
+
+def check_order(database: sqlite3.Connection, signed: SignedFile, decision_id: str,
+                latest: tuple[str, str] | None) -> None:
+    """Refuse a decision that is older than the source's latest one, given as (decision_id, decided_at)."""
+    if latest is None or latest[0] == decision_id:
+        return
+    if database.execute("SELECT 1 FROM archive_review_decisions WHERE decision_id=?", (decision_id,)).fetchone():
+        raise ValueError("this exact decision has already been replaced by a later one; to return to it, "
+                         "change the review note and sign again")
+    times = [row[0] for row in database.execute(
+        "SELECT i.signed_at FROM archive_signed_decisions s JOIN archive_signed_imports i "
+        "ON i.envelope_sha256=s.envelope_sha256 WHERE s.decision_id=?", (latest[0],))] or [latest[1]]
+    if datetime.fromisoformat(signed.envelope["signed_at"]) <= max(map(datetime.fromisoformat, times)):
+        raise ValueError("this file was signed before the source's latest decision was made")
 
 
 _TRUSTED = ("JOIN archive_signed_imports i ON i.envelope_sha256=s.envelope_sha256 "
