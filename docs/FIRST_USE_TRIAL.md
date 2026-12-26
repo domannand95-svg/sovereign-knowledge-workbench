@@ -58,6 +58,26 @@ One CSV can hold up to 5,000 rows and 8 MiB, with at most 1 MiB in a row and 131
 characters in a field, and can store up to 7 MiB of decisions. It must be an ordinary file,
 not reached through a link. Anything else is refused and nothing is imported.
 
+### When someone else fills in the review file
+
+By default the reviewer name in a CSV is only text. To check who really approved a file:
+
+1. The reviewer runs `archive-reviewer-key reviewer.pem` on their own computer and gives you the
+   public key it prints. The private key stays with them, protected by a passphrase.
+2. You confirm the key with them some other way, such as in person, then run
+   `archive-reviewer-enrol --reviewer NAME --public-key KEY --state-db DB`.
+3. The reviewer completes the CSV without removing any rows and signs it:
+   `archive-import-sign review.csv --reviewer NAME --private-key reviewer.pem --output review.sig.json`.
+4. You import it with `archive-review-import review.csv --signature review.sig.json --state-db DB`.
+
+Dataset allocations work the same way: the reviewer adds `--allocations allocations.jsonl` when
+signing, and you pass `--signature` to `archive-dataset-allocate`.
+
+**Enrolling the first reviewer is permanent for that database.** It then refuses every unsigned
+review CSV and allocation, and `archive-dataset-export` refuses any decision or allocation without
+a trusted signature, including ones made earlier or on the local review screen. If a key is lost or
+exposed, run `archive-reviewer-revoke`; the work it signed must be signed again with a new key.
+
 ## 4. Find documents that need attention
 
 | What | Where it shows |

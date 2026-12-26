@@ -16,6 +16,8 @@ from urllib.parse import quote
 from .analysis import NOT_STORED_SUMMARY, stored_summary
 from .bounded_import import MIB, RecordLines, RecordTooLarge, read_import, scan_json
 from .model import FileRecord
+from . import signed_imports
+from .signed_imports import SignedFile
 
 
 SCHEMA = """
@@ -471,6 +473,7 @@ def connect(path: Path) -> sqlite3.Connection:
     database.execute("PRAGMA foreign_keys=ON")
     database.execute("PRAGMA journal_mode=WAL")
     database.executescript(SCHEMA)
+    database.executescript(signed_imports.SCHEMA)
     return database
 
 
@@ -1293,7 +1296,16 @@ def read_review_csv(path: Path) -> list[dict[str, str | None]]:
     skipped and not counted. A row with too few fields gets None for the missing ones and is
     reported with the other problems by import_review_rows.
     """
-    lines = RecordLines(read_import(path, REVIEW_CSV_FILE_BYTES, "Review CSV"), REVIEW_CSV_RECORD_BYTES)
+    return parse_review_csv(read_review_csv_bytes(path))
+
+
+def read_review_csv_bytes(path: Path) -> bytes:
+    return read_import(path, REVIEW_CSV_FILE_BYTES, "Review CSV")
+
+
+def parse_review_csv(data: bytes) -> list[dict[str, str | None]]:
+    """Parse the bytes of a review CSV; see read_review_csv."""
+    lines = RecordLines(data, REVIEW_CSV_RECORD_BYTES)
     reader = csv.reader(lines)
     rows: list[dict[str, str | None]] = []
     number = 1
@@ -1333,13 +1345,37 @@ def _database_row(line: int):
         raise
 
 
-def import_review_csv(database: sqlite3.Connection, path: Path) -> int:
+def import_review_csv(database: sqlite3.Connection, path: Path, signature: Path | None = None) -> int:
     """Import all decided rows, or none. Problems in the file are reported together."""
-    return import_review_rows(database, read_review_csv(path))
+    data = read_review_csv_bytes(path)
+    signed = signed_imports.read_envelope(signature, data) if signature else None
+    return import_review_rows(database, parse_review_csv(data), signed)
 
 
-def import_review_rows(database: sqlite3.Connection, rows: list[dict[str, str | None]]) -> int:
-    """Import rows from read_review_csv in one transaction of its own, or import nothing."""
+def review_subject(rows: list[dict[str, str | None]]) -> str:
+    """The frozen subject a reviewer signs: every source of the batches as the file lists them."""
+    return signed_imports.batches_subject({
+        (row["batch_id"] or "", row["source_id"] or "", row["source_sha256"] or "") for row in rows})
+
+
+def _verify_review_signature(database: sqlite3.Connection, rows: list[dict[str, str | None]],
+                             signed: SignedFile | None) -> str | None:
+    batches = {row["batch_id"] for row in rows}
+    members = {member for batch in batches for member in database.execute(
+        "SELECT i.batch_id,i.source_id,s.source_sha256 FROM review_batch_items i "
+        "JOIN review_sources s ON s.source_id=i.source_id WHERE i.batch_id=?", (batch,))}
+    reviewers = {row["reviewer"].strip() for row in rows if row["decision"].strip()}
+    return signed_imports.verify(database, signed, purpose=signed_imports.REVIEW, reviewers=reviewers,
+                                 subject=signed_imports.batches_subject(members))
+
+
+def import_review_rows(database: sqlite3.Connection, rows: list[dict[str, str | None]],
+                       signed: SignedFile | None = None) -> int:
+    """Import rows from parse_review_csv in one transaction of its own, or import nothing.
+
+    ``signed`` is required once the database has enrolled a reviewer. It must cover the bytes
+    the rows were parsed from.
+    """
     if database.in_transaction:
         raise RuntimeError("Review CSV import refused: the connection is already in a transaction")
     problems: list[str] = []
@@ -1381,6 +1417,7 @@ def import_review_rows(database: sqlite3.Connection, rows: list[dict[str, str | 
     imported = stored = 0
     try:
         database.execute("BEGIN IMMEDIATE")
+        envelope = _verify_review_signature(database, rows, signed)
         for line, row in enumerate(rows, start=2):
             with _database_row(line):
                 _validate_review_source_identity(database, row)
@@ -1395,6 +1432,9 @@ def import_review_rows(database: sqlite3.Connection, rows: list[dict[str, str | 
                                  "nothing was imported")
             with _database_row(line):
                 imported += _insert_review_decision(database, values)
+                if envelope:
+                    database.execute("INSERT OR IGNORE INTO archive_signed_decisions VALUES(?,?)",
+                                     (values[0], envelope))
         database.commit()
         # On a connection opened with autocommit=True, commit() and rollback() do nothing.
         if database.in_transaction:
@@ -1426,6 +1466,14 @@ def record_review_decision(database: sqlite3.Connection, row: dict[str, str], *,
     return inserted
 
 
+def review_decision_id(row: dict[str, str]) -> str:
+    canonical = json.dumps({key: row[key] for key in REVIEW_COLUMNS},
+                           sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(
+        ("SOVEREIGN_WORKBENCH_ARCHIVE_REVIEW_V1\0" + canonical).encode()
+    ).hexdigest()
+
+
 def _review_decision_values(database: sqlite3.Connection, row: dict[str, str]) -> tuple[str, ...]:
     """Check one decision and return the exact values to store, in column order."""
     if set(row) != set(REVIEW_COLUMNS):
@@ -1440,12 +1488,7 @@ def _review_decision_values(database: sqlite3.Connection, row: dict[str, str]) -
         raise ValueError("Reviewer and review_note are required")
     if row["decision"] == "NEEDS_RESEARCH" and not row["research_question"].strip():
         raise ValueError("NEEDS_RESEARCH requires a research question")
-    canonical = json.dumps({key: row[key] for key in REVIEW_COLUMNS},
-                           sort_keys=True, separators=(",", ":"))
-    decision_id = hashlib.sha256(
-        ("SOVEREIGN_WORKBENCH_ARCHIVE_REVIEW_V1\0" + canonical).encode()
-    ).hexdigest()
-    return (decision_id, row["source_id"], row["batch_id"], row["decision"], row["topic"],
+    return (review_decision_id(row), row["source_id"], row["batch_id"], row["decision"], row["topic"],
             row["maturity"], row["authority"], row["confidence"], row["privacy_status"],
             row["canonical_status"], row["review_note"], row["supersedes"], row["replaced_by"],
             row["research_question"], row["reviewer"].strip(), _now())
@@ -1806,12 +1849,47 @@ def read_dataset_allocations(path: Path) -> bytes:
     return data
 
 
-def import_dataset_allocations(database: sqlite3.Connection, input_path: Path) -> int:
-    return import_dataset_allocation_bytes(database, read_dataset_allocations(input_path))
+def import_dataset_allocations(database: sqlite3.Connection, input_path: Path,
+                               signature: Path | None = None) -> int:
+    data = read_dataset_allocations(input_path)
+    return import_dataset_allocation_bytes(
+        database, data, signed_imports.read_envelope(signature, data) if signature else None)
 
 
-def import_dataset_allocation_bytes(database: sqlite3.Connection, data: bytes) -> int:
-    """Append human allocations atomically without granting training execution authority."""
+def allocated_sources(data: bytes) -> list[str]:
+    """The sources named in the bytes from read_dataset_allocations, before other checks."""
+    values = [json.loads(line) for line in io.StringIO(data.decode("utf-8"), newline=None) if line.strip()]
+    if not all(isinstance(value, dict) and isinstance(value.get("source_id"), str) for value in values):
+        raise ValueError("Dataset allocation fields do not match the frozen contract")
+    return [value["source_id"] for value in values]
+
+
+def _record_signed_allocations(database: sqlite3.Connection, bound: list[tuple[str, ...]],
+                               signed: SignedFile | None) -> None:
+    """Tie each allocation to the signed decision it rests on, which must still be the latest."""
+    if signed is None and not signed_imports.signatures_required(database):
+        return
+    trusted = signed_imports.signed_decisions(database)
+    decisions = {}
+    for row in bound:
+        decisions[row[1]] = database.execute(
+            f"SELECT decision_id FROM archive_review_decisions WHERE source_id=? "
+            f"ORDER BY {LATEST_DECISION_ORDER} LIMIT 1", (row[1],)).fetchone()[0]
+    envelope = signed_imports.verify(
+        database, signed, purpose=signed_imports.ALLOCATION, reviewers={row[6] for row in bound},
+        subject=signed_imports.decisions_subject(decisions))
+    if not trusted.issuperset(decisions.values()):
+        raise ValueError("An allocation rests on a review decision that no trusted reviewer signed")
+    database.executemany("INSERT OR IGNORE INTO archive_signed_allocations VALUES(?,?,?)",
+                         [(row[0], decisions[row[1]], envelope) for row in bound])
+
+
+def import_dataset_allocation_bytes(database: sqlite3.Connection, data: bytes,
+                                    signed: SignedFile | None = None) -> int:
+    """Append human allocations atomically without granting training execution authority.
+
+    ``signed`` is required once the database has enrolled a reviewer. It must cover ``data``.
+    """
     command = "archive-dataset-allocate"
     if database.in_transaction:
         raise ValueError(f"{command}: the connection is already in a transaction")
@@ -1822,6 +1900,7 @@ def import_dataset_allocation_bytes(database: sqlite3.Connection, data: bytes) -
     try:
         database.execute("BEGIN")
         check_split = _trusted_splits(database)
+        rows = []
         with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8") as stream:
             for line_number, line in enumerate(stream, start=1):
                 if not line.strip():
@@ -1844,8 +1923,10 @@ def import_dataset_allocation_bytes(database: sqlite3.Connection, data: bytes) -
                 except sqlite3.IntegrityError as exc:
                     raise ValueError("A source already has a different immutable dataset allocation") from exc
                 imported += cursor.rowcount
+                rows.append(bound)
 
         line_number = None
+        _record_signed_allocations(database, rows, signed)
         committing = True
         database.execute("COMMIT")
     except BaseException as exc:
@@ -1967,6 +2048,12 @@ def export_training_split(database: sqlite3.Connection, train: Path, evaluation:
     if len(rows) < 400:
         raise ValueError("At least 400 human-reviewed allocated examples are required for dataset export")
     train_rows, eval_rows = [], []
+    if signed_imports.signatures_required(database):
+        decisions = signed_imports.signed_decisions(database)
+        allocations = signed_imports.signed_allocations(database)
+        if any(row[0] not in decisions or (row[1], row[0]) not in allocations for row in rows):
+            raise ValueError("Dataset export requires a trusted signature on every current decision "
+                             "and on the allocation made from it")
     family_splits: dict[str, str] = {}
     category_counts = {category: 0 for category in BEHAVIOR_CATEGORIES}
     train_category_counts = {category: 0 for category in BEHAVIOR_CATEGORIES}

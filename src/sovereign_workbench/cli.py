@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import sqlite3
 import sys
@@ -23,7 +24,7 @@ from .review_batches import (admit as admit_review_sources, connect as connect_r
                              counts as review_batch_counts, commit_prepared_batch as commit_prepared_review_batch,
                              prepare_next as prepare_review_batch,
                              pending_source_ids, stale_pending as stale_pending_sources,
-                             export_review_csv, export_review_xlsx, import_review_rows, read_review_csv,
+                             export_review_csv, export_review_xlsx, import_review_rows, parse_review_csv, read_review_csv_bytes,
                              relationship_counts, routing_counts,
                              open_import_exclusions, record_import_exclusions,
                              stored_text_inventory, pending_overview)
@@ -34,6 +35,8 @@ from .review_batches import list_intake_roots, register_intake_root
 from .search import connect_readonly, search_archive
 from .bounded_import import MIB, _absolute
 from .review_batches import DATASET_ALLOCATION_FILE_BYTES, import_dataset_allocation_bytes, read_dataset_allocations
+from .review_batches import allocated_sources, review_decision_id, review_subject
+from . import signed_imports
 from .review_batches import import_research_lines, read_research_returns, research_returns_are_stored
 from .intake import scan_files
 from .analysis import classify, privacy_findings
@@ -203,6 +206,25 @@ def parser() -> argparse.ArgumentParser:
     batch_export.add_argument("--xlsx", action="store_true", help="Export a formatted Excel review workbook")
     batch_import = commands.add_parser("archive-review-import", help="Import hash-bound human review decisions")
     batch_import.add_argument("review_csv", type=Path); batch_import.add_argument("--state-db", required=True, type=Path)
+    batch_import.add_argument("--signature", type=Path,
+                              help="the reviewer's signature file; required once a reviewer is enrolled")
+    reviewer_key = commands.add_parser("archive-reviewer-key", help="Create a reviewer's signing key (run by the reviewer)")
+    reviewer_key.add_argument("private_key", type=Path, help="new file to write; it is protected by a passphrase")
+    reviewer_enrol = commands.add_parser("archive-reviewer-enrol", help="Trust a reviewer's key; this database "
+                                         "then refuses unsigned imports for good")
+    reviewer_enrol.add_argument("--reviewer", required=True); reviewer_enrol.add_argument("--public-key", required=True)
+    reviewer_enrol.add_argument("--state-db", required=True, type=Path)
+    reviewer_revoke = commands.add_parser("archive-reviewer-revoke", help="Stop trusting a reviewer's key and "
+                                          "everything it signed")
+    reviewer_revoke.add_argument("--public-key", required=True); reviewer_revoke.add_argument("--reason", required=True)
+    reviewer_revoke.add_argument("--state-db", required=True, type=Path)
+    import_sign = commands.add_parser("archive-import-sign", help="Sign a completed review CSV or an allocation "
+                                      "file (run by the reviewer; no database needed)")
+    import_sign.add_argument("review_csv", type=Path)
+    import_sign.add_argument("--allocations", type=Path, help="sign this allocation file, which rests on the "
+                             "decisions in the review CSV, instead of the review CSV")
+    import_sign.add_argument("--reviewer", required=True); import_sign.add_argument("--private-key", required=True, type=Path)
+    import_sign.add_argument("--output", required=True, type=Path)
     batch_status = commands.add_parser("archive-batch-status", help="Show durable archive review counts")
     batch_status.add_argument("--state-db", required=True, type=Path)
     batch_status.add_argument("--format", choices=("auto", "json", "text"), default="auto",
@@ -226,6 +248,8 @@ def parser() -> argparse.ArgumentParser:
     dataset_allocate = commands.add_parser("archive-dataset-allocate", help="Import immutable human dataset allocations")
     dataset_allocate.add_argument("input", type=Path)
     dataset_allocate.add_argument("--state-db", required=True, type=Path)
+    dataset_allocate.add_argument("--signature", type=Path,
+                                  help="the reviewer's signature file; required once a reviewer is enrolled")
     family_build = commands.add_parser("archive-family-build", help="Build inert candidate document families and claim matrices")
     family_build.add_argument("--state-db", required=True, type=Path)
     family_show = commands.add_parser("archive-family-show", help="Show one candidate family review report")
@@ -580,16 +604,51 @@ def main(argv: list[str] | None = None) -> int:
                 exported = (export_review_xlsx if args.xlsx else export_review_csv)(database, args.batch_id, args.output)
                 print(json.dumps({"output": str(exported.resolve()), "authority": "none"}, sort_keys=True))
             return 0
+        if args.command == "archive-reviewer-key":
+            passphrase = getpass.getpass("New passphrase: ")
+            if getpass.getpass("Repeat it: ") != passphrase:
+                raise ValueError("The passphrases do not match")
+            print(json.dumps({"public_key": signed_imports.create_key(args.private_key, passphrase)}))
+            return 0
+        if args.command == "archive-import-sign":
+            data = read_review_csv_bytes(args.review_csv)
+            rows = parse_review_csv(data)
+            purpose, subject = signed_imports.REVIEW, review_subject(rows)
+            if args.allocations:
+                data = read_dataset_allocations(args.allocations)
+                decided = {row["source_id"]: review_decision_id(row) for row in rows if (row["decision"] or "").strip()}
+                sources = allocated_sources(data)
+                if not decided.keys() >= set(sources):
+                    raise ValueError("The review CSV has no decision for an allocated source")
+                purpose = signed_imports.ALLOCATION
+                subject = signed_imports.decisions_subject({source: decided[source] for source in sources})
+            key = signed_imports.load_key(args.private_key, getpass.getpass("Passphrase: "))
+            envelope = signed_imports.sign(key, purpose=purpose, reviewer=args.reviewer, data=data, subject=subject)
+            with args.output.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(json.dumps(envelope, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+            print(json.dumps({"signed": purpose, "reviewer": envelope["reviewer"], "output": str(args.output)}))
+            return 0
+        if args.command in ("archive-reviewer-enrol", "archive-reviewer-revoke"):
+            with connect_review_batches(args.state_db) as database:
+                if args.command == "archive-reviewer-enrol":
+                    signed_imports.enrol(database, args.reviewer, args.public_key)
+                else:
+                    signed_imports.revoke(database, args.public_key, args.reason)
+            print(json.dumps({"public_key": args.public_key, "unsigned_imports_refused": True}, sort_keys=True))
+            return 0
         if args.command == "archive-review-import":
-            rows = read_review_csv(args.review_csv)  # before the database is opened or created
+            data = read_review_csv_bytes(args.review_csv)  # before the database is opened or created
+            rows = parse_review_csv(data)
+            signed = signed_imports.read_envelope(args.signature, data) if args.signature else None
             try:
                 with connect_review_batches(args.state_db) as database:
-                    imported = import_review_rows(database, rows)
+                    imported = import_review_rows(database, rows, signed)
             except sqlite3.Error as error:
                 where = "".join(f"{note}: " for note in getattr(error, "__notes__", ()))
                 raise ValueError(f"Review CSV import stopped on a database error: {where}{error}; "
                                  "nothing was imported") from error
-            print(json.dumps({"imported": imported, "authority": "none"}, sort_keys=True))
+            print(json.dumps({"imported": imported, "authority": "none",
+                              "reviewer_signature_verified": signed is not None}, sort_keys=True))
             return 0
         if args.command == "archive-batch-status":
             with connect_review_batches(args.state_db) as database:
@@ -647,9 +706,11 @@ def main(argv: list[str] | None = None) -> int:
                     f"{limit // MIB} MiB ({limit} bytes), not reached through a link. "
                     "A folder in the input path does not exist."
                 ) from None
+            signed = signed_imports.read_envelope(args.signature, data) if args.signature else None
             with connect_review_batches(args.state_db) as database:
-                imported = import_dataset_allocation_bytes(database, data)
+                imported = import_dataset_allocation_bytes(database, data, signed)
                 print(json.dumps({"imported": imported, "authority": "none",
+                                  "reviewer_signature_verified": signed is not None,
                                   "training_authorized": False}, sort_keys=True))
             return 0
         if args.command == "archive-family-build":
