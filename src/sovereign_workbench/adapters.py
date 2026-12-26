@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .bounded_worker import MIB, Limits, WorkerLimitExceeded, run_bounded
+from .guarded_io import private_copy, read_regular_within
 from .private_paths import connect_state
 
 import json
@@ -10,6 +12,7 @@ import shlex
 import subprocess
 import sqlite3
 import secrets
+import time
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
@@ -19,6 +22,17 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 class AdapterError(RuntimeError):
     pass
+
+
+BKI_TOTAL_SECONDS = 60.0  # reading, validation and the final re-read together
+BKI_CHILD_SECONDS = 30.0
+BKI_MEMORY_BYTES = 1024 * MIB
+BKI_MAX_INPUT_BYTES = 4 * MIB
+BKI_MAX_OUTPUT_BYTES = 32 * MIB  # the only large field is the diff of the two inputs
+BKI_MAX_JSON_ITEMS = 100_000
+BKI_MAX_LOG_ITEMS = 50_000
+BKI_MAX_LOG_CHARS = 8_192
+_JSON_STRING = re.compile(rb'"(?:[^"\\]|\\.)*+"', re.DOTALL)
 
 
 def _receipt_payload(receipt: dict) -> bytes:
@@ -61,35 +75,64 @@ def validate_with_bki(source: Path, candidate: Path, bki_root: Path) -> dict:
         return datetime.fromisoformat(value.upper().replace("Z", "+00:00")).tzinfo is not None
 
     validator = Draft202012Validator(schema, format_checker=checker)
-    source, candidate = source.resolve(strict=True), candidate.resolve(strict=True)
+    deadline = time.monotonic() + BKI_TOTAL_SECONDS
 
-    def digest(path: Path) -> str:
-        with path.open("rb") as stream:
-            return hashlib.file_digest(stream, "sha256").hexdigest()
+    def left() -> float:
+        return deadline - time.monotonic()
 
-    expected_source, expected_candidate = digest(source), digest(candidate)
-    command = [
-        os.environ.get("SKW_PYTHON", "python"), "-m", "tooling.normalization.cli",
-        "--source", str(source), "--candidate", str(candidate),
-        "--format", "bki.validation.v1",
-    ]
-    completed = subprocess.run(command, cwd=bki_root.resolve(), capture_output=True, timeout=30, check=False)
-    if completed.returncode not in (0, 2):
-        raise AdapterError(f"BKI failed closed with exit {completed.returncode}")
+    def read(path: Path) -> bytes:
+        # A link as the final part is refused; the folder may be reached through one.
+        path = path.absolute()
+        return read_regular_within(path.parent.resolve(strict=True) / path.name, BKI_MAX_INPUT_BYTES, left())
+
     try:
-        result = json.loads(completed.stdout.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise AdapterError("BKI returned malformed output") from exc
-    try:
-        validator.validate(result)
-    except ValidationError as exc:
-        raise AdapterError("BKI result failed schema validation") from exc
-    if (result["source_sha256"] != expected_source
-            or result["candidate_sha256"] != expected_candidate):
-        raise AdapterError("BKI result does not match source and candidate hashes")
-    if digest(source) != expected_source or digest(candidate) != expected_candidate:
-        raise AdapterError("BKI inputs changed during validation")
+        source_bytes, candidate_bytes = read(source), read(candidate)
+        # BKI reads private copies, so the hashes below describe exactly what it was given.
+        with (private_copy(source_bytes, source.name) as source_copy,
+              private_copy(candidate_bytes, candidate.name) as candidate_copy):
+            completed = run_bounded(
+                [os.environ.get("SKW_PYTHON", "python"), "-m", "tooling.normalization.cli",
+                 "--source", str(source_copy), "--candidate", str(candidate_copy),
+                 "--format", "bki.validation.v1"],
+                Limits(seconds=min(left(), BKI_CHILD_SECONDS), memory_bytes=BKI_MEMORY_BYTES,
+                       stdout_bytes=BKI_MAX_OUTPUT_BYTES), cwd=bki_root.resolve())
+        if completed.returncode not in (0, 2):
+            raise AdapterError(f"BKI failed closed with exit {completed.returncode}")
+        result = _bounded_json(completed.stdout)
+        try:
+            validator.validate(result)
+        except ValidationError as exc:
+            raise AdapterError("BKI result failed schema validation") from exc
+        _check_bki_sizes(result)
+        if (result["source_sha256"] != hashlib.sha256(source_bytes).hexdigest()
+                or result["candidate_sha256"] != hashlib.sha256(candidate_bytes).hexdigest()):
+            raise AdapterError("BKI result does not match source and candidate hashes")
+        # Separate from integrity: is the result still about the files as they are now?
+        if read(source) != source_bytes or read(candidate) != candidate_bytes:
+            raise AdapterError("BKI inputs changed during validation")
+    except WorkerLimitExceeded as exc:
+        raise AdapterError(f"BKI validation stopped at its {exc.limit} limit") from exc
     return result
+
+
+def _bounded_json(payload: bytes) -> object:
+    """Count structure outside strings before building any objects."""
+    structure = _JSON_STRING.sub(b"", payload)
+    if sum(structure.count(mark) for mark in (b"[", b"{", b",")) > BKI_MAX_JSON_ITEMS:
+        raise AdapterError("BKI output has too many items")
+    try:
+        return json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise AdapterError("BKI returned malformed output") from exc
+
+
+def _check_bki_sizes(result: dict) -> None:
+    """Maxima kept beside the packaged schema, which is BKI's published contract unchanged."""
+    log = result["classification_log"]
+    if (len(log) > BKI_MAX_LOG_ITEMS or any(len(item) > BKI_MAX_LOG_CHARS for item in log)
+            or any(len(value) > 1024 for name, value in result.items()
+                   if name != "diff" and isinstance(value, str))):
+        raise AdapterError("BKI result exceeds its size limits")
 
 
 def request_sovereign_authorization(proposal: dict) -> dict:

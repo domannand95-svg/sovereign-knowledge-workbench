@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePath
 from urllib.parse import quote
 
-from .extract import extract_text_from_bytes
+from .extract import PdfBudget, extract_text_from_bytes
 
 
 # Provisional limits for one imported evidence return.
@@ -90,7 +90,8 @@ def _claim_units(text: str) -> list[tuple[str, str, str]]:
     return claims[:500]
 
 
-def _verified_text(root: str, relative_path: str, expected_sha256: str) -> str:
+def _verified_text(root: str, relative_path: str, expected_sha256: str,
+                   pdf_budget: PdfBudget | None = None) -> str:
     base = Path(root).absolute()
     path = base / relative_path.replace("\\", "/")
     if not path.is_relative_to(base) or ".." in path.parts:
@@ -98,7 +99,7 @@ def _verified_text(root: str, relative_path: str, expected_sha256: str) -> str:
     data, _ = read_regular(path, 100 * 1024 * 1024)
     if hashlib.sha256(data).hexdigest() != expected_sha256:
         raise ValueError("Family source hash changed after intake")
-    text, status = extract_text_from_bytes(data, path.suffix)
+    text, status = extract_text_from_bytes(data, path.suffix, pdf_budget=pdf_budget)
     if status != "extracted" or text is None:
         return ""
     return text
@@ -137,8 +138,9 @@ def build_family_proposals(database: sqlite3.Connection) -> dict[str, int]:
             union(source_id, related[0])
 
     text_cache: dict[str, str] = {}
+    pdf_budget = PdfBudget()
     for row in rows:
-        text_cache[row[0]] = _verified_text(row[5], row[1], row[2]) or row[4]
+        text_cache[row[0]] = _verified_text(row[5], row[1], row[2], pdf_budget) or row[4]
     for index, left in enumerate(rows):
         for right in rows[index + 1:]:
             if _family_key(left[1], left[3]) == _family_key(right[1], right[3]):

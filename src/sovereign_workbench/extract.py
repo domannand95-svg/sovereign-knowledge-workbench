@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import sys
+import time
+from importlib.util import find_spec
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
+from . import pdf_worker
+from .bounded_worker import MIB, Limits, WorkerLimitExceeded, run_bounded
+
+PDF_MEMORY_BYTES = 768 * MIB
+CPU_LIMIT_CODES = (-24, -9, 1816)  # SIGXCPU, SIGKILL after it, ERROR_NOT_ENOUGH_QUOTA
 
 TEXT_SUFFIXES = {
     ".txt", ".md", ".rst", ".csv", ".tsv", ".json", ".jsonl", ".yaml",
@@ -57,23 +65,41 @@ def _extract_docx(path: Path | BinaryIO, max_chars: int) -> tuple[str | None, st
     return "\n".join(paragraphs)[:max_chars], "extracted"
 
 
-def _pdf_pages(reader, limit):
-    from itertools import islice
-    remaining = min(max(limit, 0), 2_000_000)
-    parts = []
-    if remaining:
-        for index, page in enumerate(islice(reader.pages, 500)):
-            if index:
-                parts.append("\n")
-                remaining -= 1
-                if not remaining:
-                    break
-            chunk = (page.extract_text() or "")[:remaining]
-            parts.append(chunk)
-            remaining -= len(chunk)
-            if not remaining:
-                break
-    return "".join(parts), "extracted"
+class PdfBudget:
+    """Worker time shared by every PDF in one operation, so many files cannot each use a full limit."""
+
+    per_file_seconds = 60.0
+
+    def __init__(self, seconds: float = 1800.0):
+        self.remaining = seconds
+
+
+def _extract_pdf(data: bytes, max_chars: int, budget: PdfBudget | None) -> tuple[str | None, str]:
+    """Parse in a child process. The parser never runs in, or outlives, the Workbench process."""
+    if find_spec("pypdf") is None:
+        return None, "pdf_dependency_missing"
+    budget = budget or PdfBudget(PdfBudget.per_file_seconds)
+    if budget.remaining <= 0:
+        return None, "pdf_batch_budget_exhausted"
+    limit = min(max(max_chars, 0), pdf_worker.MAX_CHARS)
+    command = [sys.executable, "-I", "-B", pdf_worker.__file__,
+               str(Path(find_spec("pypdf").origin).parent.parent), str(limit)]
+    started = time.monotonic()
+    try:
+        result = run_bounded(command, Limits(
+            seconds=min(budget.per_file_seconds, budget.remaining), memory_bytes=PDF_MEMORY_BYTES,
+            stdout_bytes=4 * pdf_worker.MAX_CHARS), stdin=data)
+    except WorkerLimitExceeded:
+        return None, "pdf_limits_exceeded"
+    except OSError:
+        return None, "pdf_extraction_failed"
+    finally:
+        budget.remaining -= time.monotonic() - started
+    if result.returncode in (pdf_worker.REFUSED, *CPU_LIMIT_CODES):
+        return None, "pdf_limits_exceeded"
+    if result.returncode:
+        return None, "pdf_extraction_failed"
+    return result.stdout.decode("utf-8", "surrogatepass"), "extracted"
 
 
 def extract_text(path: Path, *, max_chars: int = 200_000) -> tuple[str | None, str]:
@@ -88,18 +114,15 @@ def extract_text(path: Path, *, max_chars: int = 200_000) -> tuple[str | None, s
         return _extract_docx(path, max_chars)
     if path.suffix.casefold() == ".pdf":
         try:
-            from pypdf import PdfReader
-        except ImportError:
-            return None, "pdf_dependency_missing"
-        try:
-            return _pdf_pages(PdfReader(path), max_chars)
-        except Exception:
+            return _extract_pdf(path.read_bytes(), max_chars, None)
+        except OSError:
             return None, "pdf_extraction_failed"
     return None, "unsupported_type"
 
 
 def extract_text_from_bytes(data: bytes, suffix: str, *,
-                            max_chars: int = 200_000) -> tuple[str | None, str]:
+                            max_chars: int = 200_000,
+                            pdf_budget: PdfBudget | None = None) -> tuple[str | None, str]:
     """Extract text from bytes the caller has already verified.
 
     Working from the exact bytes that were hashed means the text cannot come from a
@@ -114,12 +137,5 @@ def extract_text_from_bytes(data: bytes, suffix: str, *,
     if suffix == ".docx":
         return _extract_docx(BytesIO(data), max_chars)
     if suffix == ".pdf":
-        try:
-            from pypdf import PdfReader
-        except ImportError:
-            return None, "pdf_dependency_missing"
-        try:
-            return _pdf_pages(PdfReader(BytesIO(data)), max_chars)
-        except Exception:
-            return None, "pdf_extraction_failed"
+        return _extract_pdf(data, max_chars, pdf_budget)
     return None, "unsupported_type"

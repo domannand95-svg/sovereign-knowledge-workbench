@@ -1,10 +1,9 @@
-import sys
 from types import SimpleNamespace
 
 import pytest
 import stage_signer
 from stage_signer import stage_keys  # noqa: F401
-from sovereign_workbench import companion, package, repository_artifacts, extract
+from sovereign_workbench import companion, package, repository_artifacts, pdf_worker
 
 
 def test_private_output_preserves_sibling(tmp_path):
@@ -21,12 +20,11 @@ def test_companion_denies_unlisted_before_open(tmp_path):
         companion.CompanionService(cfg).plan(dict(source_path=str(tmp_path/"missing"), staging_root=str(tmp_path)))
 
 
-def test_pdf_stops_at_limit(monkeypatch):
+def test_pdf_stops_at_limit():
     def pages():
         yield SimpleNamespace(extract_text=lambda: "page")
         raise AssertionError("extra page")
-    monkeypatch.setitem(sys.modules, "pypdf", SimpleNamespace(PdfReader=lambda _: SimpleNamespace(pages=pages())))
-    assert extract.extract_text_from_bytes(b"", ".pdf", max_chars=4) == ("page", "extracted")
+    assert pdf_worker.pages_text(pages(), 4) == "page"
 
 
 def test_regular_files_only(tmp_path):

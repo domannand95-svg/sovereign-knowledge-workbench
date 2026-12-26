@@ -1,12 +1,15 @@
 """Pin directory components while opening, publishing or removing a child."""
 import hashlib
 import os
-import stat
 import secrets
+import stat
+import sys
+import tempfile
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
 from . import private_paths
+from .bounded_worker import MIB, Limits, run_bounded
 
 
 @contextmanager
@@ -120,6 +123,53 @@ def hash_regular(path, limit):
                 or final.st_mtime_ns != initial.st_mtime_ns):
             raise OSError("Input changed during hashing")
         return digest.hexdigest(), initial.st_size
+
+
+@contextmanager
+def private_copy(data, name):
+    """Yield the path of an owner-only file holding exactly ``data``, in its own new folder."""
+    if Path(name).name != name or name in ("", ".", ".."):
+        raise ValueError("Invalid file name")
+    folder = Path(tempfile.gettempdir()).resolve() / f"skw-input-{secrets.token_hex(16)}"
+    target = folder / name
+    made = False
+    try:
+        with directory(folder, exclusive=True):
+            made = True
+            if os.name == "nt":
+                raw = private_paths.create_windows_copy(target)
+            else:
+                raw = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(raw, "wb") as stream:
+                    stream.write(data)
+                yield target
+            finally:
+                target.unlink(missing_ok=True)
+    finally:
+        if made:
+            folder.rmdir()  # after the folder is no longer pinned; fails if anything was added
+
+
+_READER = (
+    "import sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from sovereign_workbench.guarded_io import read_regular\n"
+    "try: data = read_regular(__import__('pathlib').Path(sys.argv[2]), int(sys.argv[3]))[0]\n"
+    "except (OSError, ValueError): sys.exit(3)\n"
+    "sys.stdout.buffer.write(data); sys.stdout.buffer.flush()\n"
+)
+
+
+def read_regular_within(path, limit, seconds):
+    """read_regular in a child process, so a read that never returns still ends at the deadline."""
+    package_root = str(Path(__file__).resolve().parent.parent)
+    result = run_bounded([sys.executable, "-I", "-B", "-c", _READER, package_root,
+                          str(Path(path).absolute()), str(limit)],
+                         Limits(seconds=seconds, memory_bytes=512 * MIB + 2 * limit, stdout_bytes=limit))
+    if result.returncode:
+        raise OSError("Expected bounded regular file")
+    return result.stdout
 
 
 def publish(target, data, *, stage=False):

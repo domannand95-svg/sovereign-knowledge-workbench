@@ -27,7 +27,7 @@ def bki_result(tmp_path, monkeypatch):
         response.stdout = json.dumps(result).encode()
         return response
 
-    monkeypatch.setattr("sovereign_workbench.adapters.subprocess.run", run)
+    monkeypatch.setattr("sovereign_workbench.adapters.run_bounded", run)
     return source, candidate, result, response
 
 
@@ -78,7 +78,7 @@ def test_bki_rejects_input_changed_during_validation(bki_result, tmp_path, monke
         (source, candidate)[index].write_bytes(b"changed fixture")
         return SimpleNamespace(returncode=0, stdout=json.dumps(result).encode())
 
-    monkeypatch.setattr("sovereign_workbench.adapters.subprocess.run", run)
+    monkeypatch.setattr("sovereign_workbench.adapters.run_bounded", run)
     with pytest.raises(AdapterError, match="changed during validation"):
         validate_with_bki(source, candidate, tmp_path)
 
@@ -86,7 +86,7 @@ def test_bki_rejects_input_changed_during_validation(bki_result, tmp_path, monke
 @pytest.mark.parametrize("payload", [b"{", b"[]", b"null"])
 def test_bki_rejects_malformed_or_non_object_output(bki_result, tmp_path, monkeypatch, payload):
     source, candidate, _, _ = bki_result
-    monkeypatch.setattr("sovereign_workbench.adapters.subprocess.run",
+    monkeypatch.setattr("sovereign_workbench.adapters.run_bounded",
                         lambda *a, **k: SimpleNamespace(returncode=0, stdout=payload))
     with pytest.raises(AdapterError):
         validate_with_bki(source, candidate, tmp_path)

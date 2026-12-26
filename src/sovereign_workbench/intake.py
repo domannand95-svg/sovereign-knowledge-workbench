@@ -8,7 +8,7 @@ import os
 from collections import defaultdict
 from pathlib import Path
 
-from .extract import extract_text_from_bytes
+from .extract import PdfBudget, extract_text_from_bytes
 from .model import FileRecord
 
 
@@ -36,6 +36,7 @@ def scan_files(
         raise IntakeError("Intake root must be a directory")
 
     records: list[FileRecord] = []
+    pdf_budget = PdfBudget()
     for path in sorted(root.rglob("*"), key=lambda value: value.as_posix().casefold()):
         if path.is_symlink() or not path.is_file() or not _contained(root, path):
             continue
@@ -56,7 +57,7 @@ def scan_files(
             continue
         data, stat = read_regular(path, max_file_bytes)
         digest = hashlib.sha256(data)
-        text, status = extract_text_from_bytes(data, path.suffix)
+        text, status = extract_text_from_bytes(data, path.suffix, pdf_budget=pdf_budget)
         records.append(FileRecord(
             relative_path=path.relative_to(root).as_posix(),
             sha256=digest.hexdigest(),

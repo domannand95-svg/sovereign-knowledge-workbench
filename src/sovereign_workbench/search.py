@@ -20,7 +20,7 @@ from urllib.parse import quote
 from pathlib import Path, PurePosixPath
 
 from .guarded_io import read_regular
-from .extract import extract_text_from_bytes
+from .extract import PdfBudget, extract_text_from_bytes
 from .review_batches import LATEST_DECISION_ORDER
 
 CONTRACT_VERSION = "sovereign.workbench.archive-search.v1"
@@ -218,6 +218,7 @@ def search_archive(database: sqlite3.Connection, query: str, *, limit: int = 50,
     unverified: list[dict[str, str]] = []
     not_searchable: list[dict[str, str]] = []
     matching_sources = 0
+    pdf_budget = PdfBudget()
     verified_ids: set[str] = set()
     # Every source is verified even after the result limit is reached, so the lists of
     # unverified and unsearchable sources are always complete.
@@ -233,7 +234,8 @@ def search_archive(database: sqlite3.Connection, query: str, *, limit: int = 50,
             suffix = PurePosixPath(relative).suffix.casefold()
             # The whole verified text is searched. Memory is bounded by max_file_bytes and
             # the extractors' own limits; compressed formats can hold more characters than bytes.
-            text, _ = extract_text_from_bytes(data or b"", suffix, max_chars=2_000_000 if suffix == ".pdf" else sys.maxsize)
+            text, _ = extract_text_from_bytes(data or b"", suffix, max_chars=2_000_000 if suffix == ".pdf" else sys.maxsize,
+                                              pdf_budget=pdf_budget)
             if text is None:
                 not_searchable.append({"source_id": source_id, "relative_path": relative,
                                        "intake_root": root, "status": NO_TEXT})
