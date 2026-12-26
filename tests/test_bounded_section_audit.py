@@ -946,6 +946,14 @@ def windows_access(path):
         assert not problem, c.WinError(problem)
         return mask.value
 
+    def full(sid_text):
+        """The full account ID. Windows may list an account by a two-letter name, such as LA."""
+        sid, written = c.c_void_p(), w.LPWSTR()
+        assert a.ConvertStringSidToSidW(sid_text, c.byref(sid)), c.WinError(c.get_last_error())
+        assert a.ConvertSidToStringSidW(sid, c.byref(written))
+        k.LocalFree(sid)
+        return written.value
+
     me = subprocess.run(["whoami.exe", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True,
                         check=True).stdout.strip().split('"')[3]
     assert a.ConvertSidToStringSidW(owner, c.byref(text))
@@ -957,7 +965,7 @@ def windows_access(path):
     # Every allow entry must name this user. Anything that is not a plain entry is reported.
     for entry in re.findall(r"\(([^()]*)\)", listed):
         kind, _flags, _mask, _object, _inherit, sid = entry.split(";")[:6]
-        if kind != "D" and not (kind == "A" and sid == me):
+        if kind != "D" and not (kind == "A" and full(sid) == me):
             problems.append(entry)
     for name, sid in (("Everyone", "S-1-1-0"), ("Authenticated Users", "S-1-5-11"), ("Users", "S-1-5-32-545"),
                       ("Administrators", "S-1-5-32-544"), ("SYSTEM", "S-1-5-18")):
