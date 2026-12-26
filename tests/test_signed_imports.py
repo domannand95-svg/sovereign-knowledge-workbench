@@ -186,6 +186,63 @@ def test_without_enrolment_unsigned_imports_work_as_before(case):
     assert si.signed_decisions(c.db) == set()
 
 
+def test_older_signed_file_cannot_replace_a_newer_decision(case):
+    c = case()
+    approve, older = c.review.read_bytes(), c.sign_review()
+    older = older.rename(older.with_name("older.json"))
+    c.rows = c.write([{**row, "decision": "REJECT"} for row in c.rows])
+    assert c.import_review() == 2
+    rejected = c.review.read_bytes()
+    c.review.write_bytes(approve)
+    with pytest.raises(ValueError, match="signed before"):
+        rb.import_review_csv(c.db, c.review, older)
+    c.rows = rb.parse_review_csv(approve)
+    assert c.import_review() == 2  # signed again, so it is now the reviewer's latest word
+    # Signing replaced wording again would record nothing, so it is refused, not ignored.
+    c.review.write_bytes(rejected)
+    c.rows = rb.parse_review_csv(rejected)
+    with pytest.raises(ValueError, match="already been replaced"):
+        c.import_review()
+
+
+def test_file_signed_before_a_local_decision_cannot_replace_it(case):
+    c = case()
+    signature = c.sign_review()
+    rb.record_review_decision(c.db, {**c.rows[0], "decision": "QUARANTINE"})
+    with pytest.raises(ValueError, match="signed before"):
+        rb.import_review_csv(c.db, c.review, signature)
+
+
+@pytest.mark.parametrize("when", ["2999-01-01T00:00:00+00:00", "2026-01-01T00:00:00", "yesterday"])
+def test_impossible_signing_times_are_refused(case, monkeypatch, when):
+    c = case()
+    with monkeypatch.context() as patch:
+        patch.setattr(si, "_now", lambda: when)
+        signature = c.sign_review()
+    with pytest.raises(ValueError, match="signing time"):
+        rb.import_review_csv(c.db, c.review, signature)
+
+
+def test_reviewer_shown_the_wrong_file_names_cannot_approve(case):
+    c = case()
+    names = [row["source_path"] for row in c.rows]
+    c.rows = c.write([{**row, "source_path": name} for row, name in zip(c.rows, reversed(names))])
+    with pytest.raises(ValueError, match="do not match this database"):
+        c.import_review()
+
+
+def test_staging_manifest_needs_trusted_signatures(case, tmp_path):
+    c = case(signed=False)
+    rb.import_review_csv(c.db, c.review)
+    assert len(rb.export_staging_manifest(c.db, tmp_path / "before.json")["items"]) == 2
+    si.enrol(c.db, "Ana", c.key.public_key().public_bytes_raw().hex())
+    with pytest.raises(ValueError, match="trusted signature"):
+        rb.export_staging_manifest(c.db, tmp_path / "unsigned.json")
+    assert not (tmp_path / "unsigned.json").exists()
+    c.import_review()
+    assert len(rb.export_staging_manifest(c.db, tmp_path / "signed.json")["items"]) == 2
+
+
 # ---- 3a: allocations rest on one signed decision
 
 def test_allocation_must_be_signed_for_the_current_signed_decision(case):
