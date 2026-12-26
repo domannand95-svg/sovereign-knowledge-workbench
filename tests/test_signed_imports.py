@@ -213,6 +213,21 @@ def test_file_signed_before_a_local_decision_cannot_replace_it(case):
         rb.import_review_csv(c.db, c.review, signature)
 
 
+def test_newer_signed_decision_is_not_accepted_without_effect(case, monkeypatch, tmp_path):
+    c = case()
+    with monkeypatch.context() as patch:  # the first import ran while this computer's clock was fast
+        patch.setattr(rb, "_now", lambda: "2999-01-01T00:00:00.000000Z")
+        c.import_review()
+    c.rows = c.complete(decision="REJECT", review_note="Not suitable after all")
+    with pytest.raises(ValueError, match="clock is behind"):
+        c.import_review()
+    assert c.count("archive_review_decisions") == 2
+    with monkeypatch.context() as patch:
+        patch.setattr(rb, "_now", lambda: "2999-01-01T00:00:01.000000Z")
+        assert c.import_review() == 2
+    assert not rb.export_staging_manifest(c.db, tmp_path / "staging.json")["items"]
+
+
 @pytest.mark.parametrize("when", ["2999-01-01T00:00:00+00:00", "2026-01-01T00:00:00", "yesterday"])
 def test_impossible_signing_times_are_refused(case, monkeypatch, when):
     c = case()

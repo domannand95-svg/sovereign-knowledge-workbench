@@ -1435,7 +1435,7 @@ def import_review_rows(database: sqlite3.Connection, rows: list[dict[str, str | 
                                  "nothing was imported")
             if envelope:
                 try:
-                    signed_imports.check_order(database, signed, values[0], database.execute(
+                    signed_imports.check_order(database, signed, values[0], values[-1], database.execute(
                         "SELECT decision_id,decided_at FROM archive_review_decisions WHERE source_id=? "
                         f"ORDER BY {LATEST_DECISION_ORDER} LIMIT 1", (values[1],)).fetchone())
                 except ValueError as error:

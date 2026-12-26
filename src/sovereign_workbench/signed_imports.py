@@ -247,7 +247,7 @@ def verify(database: sqlite3.Connection, signed: SignedFile | None, *, purpose: 
     return identity
 
 
-def check_order(database: sqlite3.Connection, signed: SignedFile, decision_id: str,
+def check_order(database: sqlite3.Connection, signed: SignedFile, decision_id: str, decided_at: str,
                 latest: tuple[str, str] | None) -> None:
     """Refuse a decision that is older than the source's latest one, given as (decision_id, decided_at)."""
     if latest is None or latest[0] == decision_id:
@@ -260,6 +260,11 @@ def check_order(database: sqlite3.Connection, signed: SignedFile, decision_id: s
         "ON i.envelope_sha256=s.envelope_sha256 WHERE s.decision_id=?", (latest[0],))] or [latest[1]]
     if datetime.fromisoformat(signed.envelope["signed_at"]) <= max(map(datetime.fromisoformat, times)):
         raise ValueError("this file was signed before the source's latest decision was made")
+    # The latest decision is the one with the latest import time. Accepting an earlier one would
+    # report success and change nothing.
+    if (decided_at, decision_id) <= (latest[1], latest[0]):
+        raise ValueError("this computer's clock is behind the time of the source's latest decision, so the "
+                         "new decision would not take effect; correct the clock and import again")
 
 
 _TRUSTED = ("JOIN archive_signed_imports i ON i.envelope_sha256=s.envelope_sha256 "
