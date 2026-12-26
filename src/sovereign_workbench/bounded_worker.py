@@ -20,13 +20,14 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 MIB = 1024 * 1024
 
 
 class WorkerLimitExceeded(RuntimeError):
-    """The child was stopped by the parent. ``limit`` is "time" or "output"."""
+    """The child was stopped by the parent. ``limit`` is "time", "output" or "storage"."""
 
     def __init__(self, limit: str):
         super().__init__(f"Worker stopped at its {limit} limit")
@@ -149,10 +150,14 @@ def _cpu_seconds(limits: Limits) -> int:
 
 
 def run_bounded(command: list[str], limits: Limits, *, stdin: bytes = b"",
-                cwd: str | os.PathLike | None = None, env: dict[str, str] | None = None) -> Completed:
+                cwd: str | os.PathLike | None = None, env: dict[str, str] | None = None,
+                over_storage: Callable[[], bool] | None = None) -> Completed:
     """Run ``command`` to completion or stop it and everything it started.
 
-    Raises WorkerLimitExceeded at the time or output limit. Memory and CPU limits act inside
+    ``over_storage`` is polled while the child runs; it stops the child when it returns true.
+    A child can write a little more between polls, so callers should also check afterwards.
+
+    Raises WorkerLimitExceeded at the time, output or storage limit. Memory and CPU limits act inside
     the child, so they appear as a nonzero return code.
     """
     if limits.seconds <= 0:
@@ -216,6 +221,7 @@ def run_bounded(command: list[str], limits: Limits, *, stdin: bytes = b"",
             pass
 
     threads: list[threading.Thread] = []
+    next_check = time.monotonic()
     try:
         if job:
             job.adopt(process)
@@ -230,6 +236,12 @@ def run_bounded(command: list[str], limits: Limits, *, stdin: bytes = b"",
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise WorkerLimitExceeded("time")
+                started = time.monotonic()
+                if over_storage and started >= next_check:
+                    if over_storage():
+                        raise WorkerLimitExceeded("storage")
+                    # Measuring a large folder must not take over the parent.
+                    next_check = time.monotonic() + max(0.2, 4 * (time.monotonic() - started))
                 wake.wait(min(left, 0.05))
         if overflow.is_set():
             raise WorkerLimitExceeded("output")

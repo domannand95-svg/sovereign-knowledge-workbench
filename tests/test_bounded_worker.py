@@ -92,3 +92,18 @@ def test_expired_budget_and_missing_command_never_start():
         run_bounded([sys.executable], Limits(seconds=0))
     with pytest.raises(FileNotFoundError):
         run_bounded(["definitely-not-a-command-19"], Limits(seconds=1))
+
+
+@pytest.mark.parametrize("fills", [True, False])
+def test_storage_check_stops_a_running_child(tmp_path, fills):
+    target = tmp_path / "fill"
+    code = f"import time\nopen({str(target)!r},'wb').write(b'x'*{1000 if fills else 10}); time.sleep({60 if fills else 0.5})"
+    over = lambda: target.exists() and target.stat().st_size > 100
+    command = [sys.executable, "-I", "-c", code]
+    if not fills:
+        assert run_bounded(command, Limits(seconds=30), over_storage=over).returncode == 0
+        return
+    started = time.monotonic()
+    with pytest.raises(WorkerLimitExceeded) as caught:
+        run_bounded(command, Limits(seconds=30), over_storage=over)
+    assert caught.value.limit == "storage" and time.monotonic() - started < 15

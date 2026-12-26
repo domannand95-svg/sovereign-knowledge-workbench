@@ -25,6 +25,18 @@ def list_plugins() -> list[dict]:
     return [asdict(manifest) for manifest in _registry().manifests()]
 
 
+def _run(plugin_id: str, plugin, request):
+    """Use the pack's own limited worker when it has one (packs before it run in this process)."""
+    if type(plugin).__module__.startswith("sovereign_plugins."):
+        try:
+            from sovereign_plugins.isolation import run_isolated
+        except ImportError:
+            pass
+        else:
+            return run_isolated(plugin_id, request)
+    return plugin.run(request)
+
+
 def run_plugin(plugin_id: str, path: Path, *, max_bytes: int = 100 * 1024 * 1024) -> dict:
     """Read the input once, then give the plugin only those bytes.
 
@@ -46,7 +58,7 @@ def run_plugin(plugin_id: str, path: Path, *, max_bytes: int = 100 * 1024 * 1024
     carries_content = "content" in {item.name for item in fields(PluginRequest)}
     with private_copy(data, resolved.name) as copy:
         request = PluginRequest(copy, digest, **({"content": data} if carries_content else {}))
-        value = plugin.run(request).to_dict()
+        value = _run(plugin_id, plugin, request).to_dict()
         if hash_regular(copy, len(data))[0] != digest:
             raise PluginRuntimeError("Plugin input changed while it was being read")
     if (

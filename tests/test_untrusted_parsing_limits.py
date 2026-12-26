@@ -287,3 +287,17 @@ def test_private_copy_is_removed_on_failure_and_rejects_paths():
         with pytest.raises(ValueError):
             with private_copy(b"", name):
                 pass
+
+
+@pytest.mark.parametrize("isolated", [True, False])
+def test_plugin_pack_worker_is_used_when_the_pack_has_one(tmp_path, monkeypatch, isolated):
+    isolation = pytest.importorskip("sovereign_plugins.isolation", reason="needs a pack with its own worker")
+    calls, real = [], isolation.run_isolated
+    monkeypatch.setattr(isolation, "run_isolated", lambda *args: calls.append(args[0]) or real(*args))
+    if not isolated:  # an older pack has no such module
+        monkeypatch.setitem(sys.modules, "sovereign_plugins.isolation", None)
+    path = tmp_path / "note.md"
+    path.write_bytes(b"person@example.com")
+    result = plugins.run_plugin("privacy.detect", path)
+    assert [item["kind"] for item in result["findings"]] == ["email"]
+    assert calls == (["privacy.detect"] if isolated else [])
