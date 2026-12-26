@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from .http_limits import body_length
+from .http_limits import BoundedHTTPServer as ThreadingHTTPServer, body_length
 
 import argparse
 import hmac
@@ -14,7 +14,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from threading import BoundedSemaphore, RLock, Timer
 from typing import Callable
@@ -28,41 +28,6 @@ from .staging import (StagingError, staging_proposal, build_plan, connect as con
                       execute, rollback, status_counts)
 
 CONTRACT_VERSION = "sovereign.workbench.companion.v1"
-
-
-class ThreadingHTTPServer(_HTTPServer):
-    """Bound accepted sockets before ThreadingMixIn can allocate workers."""
-
-    connection_limit = 16
-    request_timeout = 10.0
-
-    def __init__(self, *args, **kwargs):
-        self._slots = BoundedSemaphore(self.connection_limit)
-        super().__init__(*args, **kwargs)
-
-    def process_request(self, request, client_address):
-        if not self._slots.acquire(blocking=False):
-            try:
-                request.settimeout(0.1)
-                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\n"
-                                b"Connection: close\r\nContent-Length: 0\r\n\r\n")
-            except OSError:
-                pass
-            finally:
-                self.shutdown_request(request)
-            return
-        try:
-            request.settimeout(self.request_timeout)
-            super().process_request(request, client_address)
-        except BaseException:
-            self._slots.release()
-            raise
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._slots.release()
 
 
 class CompanionError(RuntimeError):

@@ -1,20 +1,30 @@
-"""Bound input on the two single-threaded HTTP/1.0 review servers."""
+"""Bound input and connections on the two HTTP/1.0 review servers.
+
+Connections are read and answered in a small fixed number of threads, so one slow
+client cannot hold up another. Everything that touches review state still happens
+one request at a time, under ``state_lock``; no client is waited for while it is held.
+"""
 import io
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
+from threading import Lock
+from weakref import WeakKeyDictionary
 
-from .http_limits import body_length
+from .http_limits import BoundedHTTPServer, body_length
 
 
-class ReviewServer(HTTPServer):
+class ReviewServer(BoundedHTTPServer):
     clock = staticmethod(time.monotonic)
-    request_timeout = 10.0
+
+    def __init__(self, *args, **kwargs):
+        self.state_lock = Lock()
+        self.input_deadlines = WeakKeyDictionary()  # one per accepted connection
+        super().__init__(*args, **kwargs)
 
     def get_request(self):
         sock, address = super().get_request()
         try:
-            # The server finishes this connection before accepting another.
-            self.input_deadline = self.clock() + self.request_timeout
+            self.input_deadlines[sock] = self.clock() + self.request_timeout
             sock.settimeout(self.request_timeout)
             return sock, address
         except Exception:
@@ -28,7 +38,7 @@ class _DeadlineReader(io.RawIOBase):
     def __init__(self, sock, server):
         self.sock = sock
         self.server = server
-        self.deadline = server.input_deadline
+        self.deadline = server.input_deadlines[sock]
 
     def readable(self):
         return True
@@ -53,6 +63,14 @@ class ReviewHandler(BaseHTTPRequestHandler):
         super().setup()
         self.rfile.close()
         self.rfile = io.BufferedReader(_DeadlineReader(self.connection, self.server))
+        self.wfile = io.BytesIO()  # sent whole in finish(), after any lock is released
+
+    def finish(self):
+        try:
+            self.connection.sendall(self.wfile.getvalue())
+        except OSError:
+            pass  # the client went away or stopped reading
+        super().finish()
 
     def parse_request(self):
         if not super().parse_request():

@@ -1,9 +1,10 @@
-"""Small deterministic input and lifecycle controls for the two serial review servers."""
+"""Small deterministic input and lifecycle controls for the two review servers."""
 import ctypes
 import json
 import os
 import socket
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -112,44 +113,101 @@ def resource_counts():
     return threading.active_count(), "process fds", len(os.listdir("/proc/self/fd"))
 
 
-def test_serial_lifecycle(review, monkeypatch):
+def ask(server, request):
+    with socket.create_connection(server.server_address, timeout=5) as client:
+        client.sendall(request)
+        response = bytearray()
+        while part := client.recv(8192):
+            response.extend(part)
+    return bytes(response)
+
+
+def settled(baseline):
+    """Workers finish just after the client sees its answer."""
+    for _ in range(100):
+        now = resource_counts()
+        if now[0] <= baseline[0] and now[2] <= baseline[2] + 2:
+            return now
+        time.sleep(0.05)
+    raise AssertionError(f"not released: {baseline} -> {now}")
+
+
+@pytest.fixture
+def running(review):
     server, module = review
-    assert server.server_address[0] == "127.0.0.1"
-    server.timeout = 2
-    active = []
-    accepted = []
-    original = server.finish_request
+    worker = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+    worker.start()
+    yield server
+    server.shutdown()
+    worker.join(5)
 
-    def handle(sock, addr):
-        accepted.append((sock, sock.gettimeout()))
-        active.append(threading.get_ident())
-        try:
-            assert active == [owner]
-            original(sock, addr)
-        finally:
-            active.pop()
 
-    owner = threading.get_ident()
-    monkeypatch.setattr(server, "finish_request", handle)
+OK = b"GET / HTTP/1.0\r\n\r\n"
 
-    def exchange(request, status):
-        with socket.create_connection(server.server_address, timeout=2) as client:
-            client.sendall(request)
-            client.shutdown(socket.SHUT_WR)
-            server.handle_request()
-            response = bytearray()
-            while part := client.recv(8192):
-                response.extend(part)
-            assert response.startswith(b"HTTP/1.0 " + status)
-        assert not active and accepted[-1][0].fileno() == -1
 
-    ok = b"GET / HTTP/1.0\r\n\r\n"
-    exchange(ok, b"200")
+@pytest.mark.parametrize("held", [b"", b"GET / HT", post(100) + b"{"], ids=["silent", "header", "body"])
+def test_incomplete_request_does_not_hold_up_others(running, held):
+    assert running.server_address[0] == "127.0.0.1"
+    with socket.create_connection(running.server_address, timeout=5) as slow:
+        slow.sendall(held)
+        started = time.monotonic()
+        for _ in range(5):
+            assert ask(running, OK).startswith(b"HTTP/1.0 200")
+        # Reaches the decision code, past the shared lock, while the other body is unfinished.
+        assert ask(running, post(3) + b"{} ").startswith(b"HTTP/1.0 400")
+        assert time.monotonic() - started < running.request_timeout / 2
+        slow.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            slow.recv(1)  # still held, not answered
+
+
+def test_connection_flood_is_bounded_and_released(running):
+    ask(running, OK)
+    time.sleep(0.2)
     baseline = resource_counts()
-    for request, status in [(post(3) + b"{}", b"400"), (ok, b"200")]:
-        exchange(request, status)
-        after = resource_counts()
-        print(module.__name__, status, "baseline", baseline, "after", after,
-              "active", len(active), "closed fd", accepted[-1][0].fileno())
-        assert after == baseline
-    assert [timeout for _, timeout in accepted] == [10, 10, 10]
+    limit = running.connection_limit
+    clients = []
+    try:
+        for _ in range(limit * 3):
+            clients.append(socket.create_connection(running.server_address, timeout=5))
+        refused = [c.recv(64) for c in clients[limit:]]
+        assert all(r.startswith(b"HTTP/1.0 503") for r in refused)
+        during = resource_counts()
+        assert during[0] - baseline[0] == limit
+        # The test's own client sockets are counted too. Windows keeps several handles per thread.
+        assert during[2] - baseline[2] <= len(clients) + (8 if os.name == "nt" else 3) * limit
+    finally:
+        for client in clients:
+            client.close()
+    settled(baseline)
+    assert ask(running, OK).startswith(b"HTTP/1.0 200")
+
+
+def test_silent_connection_ends_at_the_deadline(running, monkeypatch):
+    monkeypatch.setattr(running, "request_timeout", 0.5)
+    with socket.create_connection(running.server_address, timeout=5) as client:
+        started = time.monotonic()
+        assert client.recv(1) == b""
+        assert time.monotonic() - started < 3
+
+
+def test_state_is_never_locked_while_sending_or_reading(review, monkeypatch):
+    server, _ = review
+    seen = []
+
+    class Client(ControlledSocket):
+        def recv_into(self, buf, *args):
+            seen.append(server.state_lock.locked())
+            return super().recv_into(buf, *args)
+
+        def sendall(self, data, *args):
+            seen.append(server.state_lock.locked())
+            super().sendall(data, *args)
+
+    with Client([(0, post(2)), (0, b"{}")]) as client:
+        with monkeypatch.context() as m:
+            m.setattr(server, "socket", SimpleNamespace(accept=lambda: (client, ("127.0.0.1", 1))))
+            accepted, address = server.get_request()
+        server.finish_request(accepted, address)
+        assert client.output.startswith(b"HTTP/1.0 400")
+    assert len(seen) == 3 and not any(seen)

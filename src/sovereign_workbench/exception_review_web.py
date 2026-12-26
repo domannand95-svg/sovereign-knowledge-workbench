@@ -40,7 +40,7 @@ def make_server(state_db: Path, reviewer: str, token: str | None = None) -> tupl
                 body=HTML.encode(); self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Content-Length",str(len(body))); self.send_header("Content-Security-Policy","default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(body); return
             if path!="/api/next": self.send_json(HTTPStatus.NOT_FOUND,{"error":"Not found"}); return
             if not self.authorized(): self.send_json(HTTPStatus.UNAUTHORIZED,{"error":"Access denied"}); return
-            with connect(database_path) as database:
+            with self.server.state_lock, connect(database_path) as database:
                 queue=exception_queue(database); self.send_json(HTTPStatus.OK,{"item":queue[0] if queue else None,"remaining":len(queue)})
         def do_POST(self) -> None:
             if urlparse(self.path).path!="/api/decision": self.send_json(HTTPStatus.NOT_FOUND,{"error":"Not found"}); return
@@ -49,7 +49,7 @@ def make_server(state_db: Path, reviewer: str, token: str | None = None) -> tupl
                 payload=json.loads(self.read_body())
                 required={"source_id","source_sha256","map_sha256","decision","reason"}
                 if not isinstance(payload,dict) or set(payload)!=required or not all(isinstance(payload[x],str) for x in required): raise ValueError("Invalid decision fields")
-                with connect(database_path) as database:
+                with self.server.state_lock, connect(database_path) as database:
                     queue=exception_queue(database)
                     if not queue or queue[0]["source_id"]!=payload["source_id"]: raise ValueError("Review queue changed; reload")
                     decide_document_map(database,payload["source_id"],payload["source_sha256"],payload["map_sha256"],payload["decision"],reviewer,payload["reason"])
